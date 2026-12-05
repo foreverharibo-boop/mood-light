@@ -29,7 +29,7 @@ function boot({ settings = {}, profiles = [], theme = 'iRiver Fog Gray Highlight
     w.eval('const extension_settings=window.settings;const getContext=()=>window.ctx;function saveSettingsDebounced(){}\n' + themeSource + '\n' + source + `
         window.api = { s, activeSlot, switchSlot, addSlot, getVars, isEnabled, toggleVar, addVar, removeVar, injectColors, clearInjection, createModal,
             generateAI, getProfiles, populateProfiles, savePreset, applyPreset, importPresets, exportPresets, setBusy, loadSettings, analyzeThemeFile, createThemeSlot, showThemePreview,
-            colors: () => currentColors,
+            colors: () => currentColors, report: () => lastApplicationReport,
             draft: colors => { currentColors = colors; if (modalEl) renderColors(colors, modalEl); },
             render: () => renderColors(currentColors, modalEl) };
     `);
@@ -389,5 +389,47 @@ test('AI edits request parent colors and preserve imported relationships without
     assert.equal(app.api.colors()[topbar.key], '#00ff00');
     assert.ok(!prompt.includes(topbar.key)); assert.equal(calls, 1);
     assert.ok(app.css().includes('--topbar:var(--main)'));
+    app.close();
+});
+
+test('blocked root colors fall back only when needed and release owned inline values on reset', () => {
+    const app = boot({ themeCss: ':root { --main: #ff5fae; } #top-bar { background: var(--main); }' });
+    app.api.createModal();
+    app.api.createThemeSlot(app.api.analyzeThemeFile({ custom_css: ':root { --main: #ff5fae; --other: #ffffff; }' }));
+    const key = app.api.getVars().find(v => v.css === '--main').key;
+    const style = app.w.document.documentElement.style;
+    style.setProperty('--main', '#ff5fae', 'important');
+    app.api.injectColors({ ...app.api.colors(), [key]: '#776890' });
+    assert.equal(style.getPropertyValue('--main'), '#776890');
+    assert.equal(style.getPropertyValue('--other'), '');
+    assert.deepEqual(clone(app.api.report().inlineFallbacks), ['--main']);
+    assert.equal(app.api.report().mismatched.length, 0);
+    app.q('[data-a="apply"]').click();
+    assert.match(app.q('.ml-status').textContent, /변수 2개 확인/);
+    app.api.clearInjection();
+    assert.equal(style.getPropertyValue('--main'), '#ff5fae');
+    assert.equal(style.getPropertyPriority('--main'), 'important');
+    assert.equal(app.api.report(), null);
+    app.close();
+});
+
+test('fallback cleanup preserves later host writes and exported diagnostics report live values', () => {
+    const app = boot(); app.api.createModal();
+    app.api.createThemeSlot(app.api.analyzeThemeFile({ custom_css: ':root { --main: #ff5fae; }' }));
+    const key = app.api.getVars()[0].key, style = app.w.document.documentElement.style;
+    style.setProperty('--main', '#ff5fae', 'important');
+    app.api.injectColors({ [key]: '#776890' });
+    style.setProperty('--main', '#112233', 'important');
+    let exported;
+    app.w.Blob = class { constructor(parts) { exported = JSON.parse(parts.join('')); } };
+    app.w.URL.createObjectURL = () => 'blob:diagnostic'; app.w.URL.revokeObjectURL = () => {};
+    app.w.HTMLAnchorElement.prototype.click = () => {};
+    app.api.exportPresets();
+    assert.equal(exported.diagnostics.current.version, '1.3.2');
+    assert.deepEqual(exported.diagnostics.current.mismatched, ['--main']);
+    assert.equal(exported.diagnostics.lastApply.mismatched.length, 0);
+    app.api.switchSlot('iriver'); // Imported slot was added beside the two built-in slots.
+    assert.equal(style.getPropertyValue('--main'), '#112233');
+    assert.equal(app.api.report(), null);
     app.close();
 });

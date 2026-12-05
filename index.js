@@ -5,6 +5,7 @@ import { analyzeTheme, isShadowGeometry, isColorLink, deriveThemeColors } from '
 
 const EXT = 'moodlight';
 const STYLE_ID = 'moodlight-override-style';
+const VERSION = '1.3.2';
 
 const DEFAULT_VARS = [
     { key: 'bodyColor', css: '--SmartThemeBodyColor', label: '기본 글자' },
@@ -243,8 +244,50 @@ async function getProfileService() {
 // ========== CSS INJECTION ==========
 function getStyleEl() {
     let el = document.getElementById(STYLE_ID);
-    if (!el) { el = document.createElement('style'); el.id = STYLE_ID; document.documentElement.appendChild(el); }
+    if (!el) { el = document.createElement('style'); el.id = STYLE_ID; }
+    if (el.parentElement !== document.head) document.head.appendChild(el);
     return el;
+}
+const inlineOverrides = new Map();
+let lastApplicationReport = null;
+function restoreInlineOverrides() {
+    const style = document.documentElement.style;
+    for (const [css, previous] of inlineOverrides) {
+        // Do not undo a newer value written by the host or another extension.
+        if (style.getPropertyValue(css) !== previous.applied || style.getPropertyPriority(css) !== 'important') continue;
+        if (previous.value) style.setProperty(css, previous.value, previous.priority);
+        else style.removeProperty(css);
+    }
+    inlineOverrides.clear();
+}
+function rootColorMatches(v, color) {
+    const actual = parseThemeColor(resolveColor(getComputedStyle(document.documentElement).getPropertyValue(v.css).trim()));
+    const expected = parseThemeColor(processColor(v, color));
+    return !!actual && !!expected && actual.color === expected.color && Math.abs(actual.alpha - expected.alpha) < 0.005;
+}
+function applicationReport(colors) {
+    const root = getComputedStyle(document.documentElement), body = getComputedStyle(document.body);
+    const variables = getVars().filter(v => colors?.[v.key] && isEnabled(v.css) && !v.direct);
+    const checked = variables.filter(v => !isShadowGeometry(v.shadowGeometry));
+    const mismatched = checked.filter(v => !rootColorMatches(v, colors[v.key])).map(v => v.css);
+    const elementColors = {};
+    for (const selector of ['#top-bar', '#chat', '#chat .mes_text', '#send_form']) {
+        const el = document.querySelector(selector);
+        if (el) { const style = getComputedStyle(el); elementColors[selector] = { color: style.color, background: style.backgroundColor }; }
+    }
+    const el = document.getElementById(STYLE_ID);
+    return { version: VERSION, slot: activeSlot().name, theme: getContext().powerUserSettings?.theme || '',
+        stylesheetConnected: !!el?.sheet, checked: checked.length, mismatched,
+        inlineFallbacks: [...inlineOverrides.keys()], elementColors,
+        variables: variables.map(v => ({ css: v.css, requested: colors[v.key], root: root.getPropertyValue(v.css).trim(), body: body.getPropertyValue(v.css).trim() })) };
+}
+function showApplicationResult(ct) {
+    const report = lastApplicationReport;
+    if (!report) return;
+    const message = report.mismatched.length
+        ? `색상 ${report.mismatched.length}개의 적용값이 일치하지 않습니다. ↑ 내보내기 파일에 확인 정보를 담았습니다.`
+        : `색상 적용 요청 완료 · 변수 ${report.checked}개 확인${report.inlineFallbacks.length ? ' · 겹친 스타일 재적용' : ''}. 화면이 그대로라면 ↑ 내보내기 파일을 보내 주세요.`;
+    setStatus(message, ct);
 }
 const _alphaCache = {};
 function readAlpha(css, fallback = 1) {
@@ -278,7 +321,8 @@ function editableVars() {
     return getVars().filter(v => !isColorLink(v.sourceValue) || (activeSlot().detachedVars || []).includes(v.css));
 }
 function renderInjection(colors, detached = activeSlot().detachedVars || []) {
-    if (!colors) { getStyleEl().textContent = ''; return; }
+    restoreInlineOverrides();
+    if (!colors) { getStyleEl().textContent = ''; lastApplicationReport = null; return; }
     colors = normalizeColors(colors);
     const vars = getVars();
     const varLines = vars.filter(v => colors[v.key] && isEnabled(v.css) && !v.direct)
@@ -290,6 +334,17 @@ function renderInjection(colors, detached = activeSlot().detachedVars || []) {
     if (varLines.length) css += `:root{${varLines.join('')}}\n`;
     if (directLines.length) css += directLines.join('\n');
     getStyleEl().textContent = css;
+    // A stylesheet !important rule cannot override an inline !important value.
+    // Fall back only for colors that the browser confirms did not take effect.
+    for (const v of vars.filter(v => colors[v.key] && isEnabled(v.css) && !v.direct && !isShadowGeometry(v.shadowGeometry))) {
+        if (rootColorMatches(v, colors[v.key])) continue;
+        const style = document.documentElement.style;
+        const value = isColorLink(v.sourceValue) && !detached.includes(v.css) ? v.sourceValue : processColor(v, colors[v.key]);
+        const previous = { value: style.getPropertyValue(v.css), priority: style.getPropertyPriority(v.css) };
+        style.setProperty(v.css, value, 'important');
+        inlineOverrides.set(v.css, { ...previous, applied: style.getPropertyValue(v.css) });
+    }
+    lastApplicationReport = applicationReport(colors);
 }
 function injectColors(colors) {
     if (!colors) return;
@@ -302,6 +357,7 @@ function injectColors(colors) {
     save();
 }
 function clearInjection() {
+    restoreInlineOverrides(); lastApplicationReport = null;
     const el = document.getElementById(STYLE_ID); if (el) el.textContent = '';
     currentColors = null; activeSlot().activePresetId = null;
     activeSlot().colors = null; activeSlot().appliedColors = null;
@@ -478,7 +534,8 @@ function applyPreset(id) {
 }
 function exportPresets() {
     const slot = activeSlot();
-    const data = { format: 'moodlight-slot', version: 2, slot: { name: slot.name, theme: slot.theme, customVars: slot.customVars, disabledVars: slot.disabledVars, presets: slot.presets } };
+    const data = { format: 'moodlight-slot', version: 2, slot: { name: slot.name, theme: slot.theme, customVars: slot.customVars, disabledVars: slot.disabledVars, presets: slot.presets },
+        diagnostics: { lastApply: lastApplicationReport, current: applicationReport(slot.appliedColors), hasAppliedColors: !!slot.appliedColors, draftColors: currentColors } };
     const url = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' }));
     const a = document.createElement('a'); a.href = url; a.download = 'moodlight-slot.json'; a.click();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
@@ -697,7 +754,7 @@ function createModal() {
     };
 
     // Actions
-    bd.querySelector('[data-a="apply"]').onclick=()=>{if(currentColors)injectColors(currentColors);};
+    bd.querySelector('[data-a="apply"]').onclick=()=>{if(currentColors){injectColors(currentColors);showApplicationResult(bd);}};
     bd.querySelector('[data-a="save"]').onclick=()=>{if(!currentColors)return;savePreset(mood.value.trim()||'무제',currentColors);renderPresets(bd);};
     bd.querySelector('[data-a="reset"]').onclick=()=>{clearInjection();currentColors=null;bd.querySelector('.ml-colors').innerHTML='';bd.querySelector('.ml-actions').style.display='none';renderPresets(bd);setStatus('초기화',bd);updateGenBtn();};
 
@@ -858,7 +915,7 @@ function renderPresets(ct) {
         const ap = document.createElement('button'); ap.className='ml-preset-apply'+(active?' applied':''); ap.textContent=active?'해제':'적용';
         ap.onclick=e=>{e.stopPropagation();
             if(active){clearInjection();currentColors=null;ct.querySelector('.ml-colors').innerHTML='';ct.querySelector('.ml-actions').style.display='none';updateGenBtn();}
-            else{applyPreset(p.id);currentColors={...p.colors};renderColors(p.colors,ct);ct.querySelector('.ml-actions').style.display='flex';updateGenBtn();}
+            else{applyPreset(p.id);currentColors={...p.colors};renderColors(p.colors,ct);ct.querySelector('.ml-actions').style.display='flex';updateGenBtn();showApplicationResult(ct);}
             renderPresets(ct);};
 
         const dl = document.createElement('button'); dl.className='ml-preset-del'; dl.textContent='✕';
