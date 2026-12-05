@@ -26,6 +26,7 @@
 
 /* --- Modal Shell --- */
 .ml-modal {
+    position: relative;
     width: 370px;
     max-width: 92vw;
     max-height: 80vh;
@@ -119,6 +120,28 @@
 }
 
 /* Tabs */
+.ml-slot-row, .ml-slot-add-row, .ml-profile-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin-bottom: 10px;
+}
+
+.ml-slot-add-row[hidden] { display: none; }
+
+.ml-slot-hint {
+    margin: -4px 0 10px;
+    font-size: 10px;
+    line-height: 1.4;
+    color: #888;
+}
+
+.ml-field-label {
+    flex: 0 0 62px;
+    font-size: 11px;
+    color: #666;
+}
+
 .ml-tabs {
     display: flex;
     gap: 0;

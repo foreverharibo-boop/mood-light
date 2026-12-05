@@ -16,11 +16,11 @@ const DEFAULT_VARS = [
     { key: 'emColor',       css: '--SmartThemeEmColor',              label: '기울임' },
     { key: 'controlBgColor',  css: '--moodlight-control-bg',          label: '체크박스 배경색',  tint: true, direct: true },
     { key: 'dropdownBgColor', css: '--moodlight-dropdown-bg',         label: '선택목록_pc전용', tint: true, direct: true },
-    { key: 'iriver13hl',   css: '--iriver13-hl',    label: '하이라이터',       direct: true },
-    { key: 'iriver13dlg',  css: '--iriver13-dlg',   label: '대사색',        direct: true },
-    { key: 'macHlLine',    css: '--accentColor',    label: 'MAC-HL_Line',  direct: true },
-    { key: 'macPromptBg',  css: '--buttonFill',      label: 'mac_프롬 배경', direct: true },
-    { key: 'iriverIcon',   css: '--iriver-muted',   label: 'iRIVER_icon',           direct: true },
+    { key: 'iriver13hl',   css: '--iriver13-hl',    label: '하이라이터',       direct: true, theme: 'iriver' },
+    { key: 'iriver13dlg',  css: '--iriver13-dlg',   label: '대사색',        direct: true, theme: 'iriver' },
+    { key: 'macHlLine',    css: '--accentColor',    label: '대사 양옆 선 색상',  direct: true, theme: 'macretro' },
+    { key: 'macPromptBg',  css: '--buttonFill',      label: '프롬프트 배경', direct: true, theme: 'macretro' },
+    { key: 'iriverIcon',   css: '--iriver-muted',   label: '아이콘',           direct: true, theme: 'iriver' },
 ];
 
 // 테마 전용 변수 → 직접 셀렉터 매핑
@@ -49,7 +49,7 @@ const DIRECT_RULES = {
     iriver13dlg: (hex) => `.mes_text q { color: ${hex} !important; }`,
 
     // MAC-HL 좌우 선 (대사 감싸는 ㅣ ㅣ 선)
-    macHlLine: (hex) => `.mes_text q { border-left: 1px solid ${hex} !important; border-right: 1px solid ${hex} !important; }`,
+    macHlLine: (hex) => `.mes_text q { border-left-color: ${hex} !important; border-right-color: ${hex} !important; }`,
 
     // MAC 프롬프트 항목 배경
     macPromptBg: (hex) => `#completion_prompt_manager #completion_prompt_manager_list li.completion_prompt_manager_prompt { background-color: ${hex} !important; }`,
@@ -78,7 +78,8 @@ const HARMONY_TYPES = [
 ];
 
 const DEFAULT_SETTINGS = { selectedProfile: '', presets: [], activePresetId: null, customVars: [], disabledVars: [] };
-let currentColors = null, modalEl = null;
+let currentColors = null, modalEl = null, busy = false;
+let busyControls = [];
 
 // ========== SETTINGS ==========
 function loadSettings() {
@@ -93,42 +94,122 @@ function loadSettings() {
             if (preset?.colors) preset.colors = normalizeColors(preset.colors);
         }
     }
+    // Keep the legacy fields intact. Copy old presets into both built-in slots
+    // so existing palettes remain available without mixing theme-specific rules.
+    if (!Array.isArray(s.slots) || !s.slots.length) {
+        s.slots = [makeSlot('macretro', '맥레트로', 'macretro'), makeSlot('iriver', '아이리버', 'iriver')];
+        for (const slot of s.slots) {
+            slot.customVars = structuredClone(s.customVars || []).filter(v => !DEFAULT_VARS.some(d => d.css === v.css));
+            slot.disabledVars = [...(s.disabledVars || [])];
+            slot.presets = structuredClone(s.presets || []);
+            slot.activePresetId = s.activePresetId;
+            const preset = slot.presets.find(p => p.id === slot.activePresetId);
+            slot.colors = preset ? { ...preset.colors } : null;
+            slot.appliedColors = preset ? { ...preset.colors } : null;
+        }
+        const theme = getContext().powerUserSettings;
+        const css = theme?.custom_css || document.getElementById('custom-style')?.textContent || '';
+        s.activeSlotId = /iriver/i.test(`${theme?.theme || ''} ${css}`) ? 'iriver'
+            : /mac.?retro|--accentColor|--buttonFill/i.test(`${theme?.theme || ''} ${css}`) ? 'macretro' : 'iriver';
+        save();
+    }
+    if (!s.slots.some(slot => slot.id === s.activeSlotId)) s.activeSlotId = s.slots[0].id;
 }
 function s() { return extension_settings[EXT]; }
 function save() { saveSettingsDebounced(); }
 
+// ========== THEME SLOTS ==========
+function makeSlot(id, name, theme = 'custom') {
+    return { id, name, theme, customVars: [], disabledVars: [], presets: [], activePresetId: null, colors: null, appliedColors: null };
+}
+function makeId() { return globalThis.crypto?.randomUUID?.() || `ml_${Date.now().toString(36)}_${Math.random().toString(36).slice(2)}`; }
+function activeSlot() { return s().slots.find(slot => slot.id === s().activeSlotId); }
+function switchSlot(id) {
+    if (busy || !s().slots.some(slot => slot.id === id)) return false;
+    activeSlot().colors = currentColors ? { ...currentColors } : null;
+    s().activeSlotId = id;
+    currentColors = activeSlot().colors ? { ...activeSlot().colors } : null;
+    for (const key of Object.keys(_alphaCache)) delete _alphaCache[key];
+    renderInjection(activeSlot().appliedColors);
+    save();
+    if (modalEl) refreshSlotUI(modalEl);
+    return true;
+}
+function addSlot(name) {
+    name = name.trim();
+    if (!name || busy) return false;
+    const slot = makeSlot(`slot_${makeId()}`, name);
+    s().slots.push(slot);
+    switchSlot(slot.id);
+    return true;
+}
+function refreshSlotUI(ct) {
+    const select = ct.querySelector('.ml-slot-select');
+    select.replaceChildren();
+    for (const slot of s().slots) {
+        const option = document.createElement('option');
+        option.value = slot.id; option.textContent = slot.name; select.appendChild(option);
+    }
+    select.value = s().activeSlotId;
+    ct.querySelector('.ml-vars-title').textContent = `${activeSlot().name} · 변수 관리`;
+    ct.querySelector('.ml-mood').value = '';
+    if (currentColors) renderColors(currentColors, ct);
+    else ct.querySelector('.ml-colors').replaceChildren();
+    ct.querySelector('.ml-actions').style.display = currentColors ? 'flex' : 'none';
+    renderPresets(ct); renderVars(ct); setStatus('', ct); updateGenBtn();
+}
+function setBusy(value) {
+    busy = value;
+    if (value) {
+        busyControls = Array.from(document.querySelectorAll('.moodlight-backdrop button, .moodlight-backdrop input, .moodlight-backdrop select, #moodlight-profile-select'))
+            .filter(el => !el.matches('.ml-close, .ml-vars-back')).map(el => [el, el.disabled]);
+        for (const [el] of busyControls) el.disabled = true;
+    } else {
+        for (const [el, disabled] of busyControls) el.disabled = disabled;
+        busyControls = [];
+    }
+}
+
 // ========== VARIABLES ==========
 function getVars() {
-    return [...DEFAULT_VARS, ...(s().customVars || []).map(v => ({ ...v, custom: true }))];
+    const slot = activeSlot();
+    return [...DEFAULT_VARS.filter(v => !v.theme || v.theme === slot.theme), ...(slot.customVars || []).map(v => ({ ...v, custom: true }))];
 }
-function isEnabled(css) { return !(s().disabledVars || []).includes(css); }
+function isEnabled(css) { return !(activeSlot().disabledVars || []).includes(css); }
 function toggleVar(css, on) {
-    const d = s(); if (!d.disabledVars) d.disabledVars = [];
+    const d = activeSlot(); if (!d.disabledVars) d.disabledVars = [];
     d.disabledVars = on ? d.disabledVars.filter(v => v !== css) : [...d.disabledVars, css];
     save();
 }
 function addVar(css, label) {
-    if (getVars().some(v => v.css === css)) return false;
-    const k = css.replace(/^--/, '').replace(/[^a-zA-Z0-9]/g, '_');
-    s().customVars.push({ key: k, css, label: label || css }); save(); return true;
+    if (!/^--[a-zA-Z_][a-zA-Z0-9_-]*$/.test(css) || getVars().some(v => v.css === css)) return false;
+    const k = `custom_${makeId().replaceAll('-', '')}`;
+    activeSlot().customVars.push({ key: k, css, label: label || css });
+    if (currentColors) currentColors[k] = toHex(getComputedStyle(document.documentElement).getPropertyValue(css).trim() || '#888888');
+    activeSlot().colors = currentColors ? { ...currentColors } : null;
+    save(); return true;
 }
 function removeVar(css) {
-    const d = s();
+    const d = activeSlot();
+    const key = d.customVars.find(v => v.css === css)?.key;
     d.customVars = (d.customVars || []).filter(v => v.css !== css);
-    d.disabledVars = (d.disabledVars || []).filter(v => v !== css); save();
+    d.disabledVars = (d.disabledVars || []).filter(v => v !== css);
+    if (key && currentColors) delete currentColors[key];
+    d.colors = currentColors ? { ...currentColors } : null;
+    renderInjection(d.appliedColors); save();
 }
 
 // ========== CONNECTION ==========
 function getProfiles() {
-    const el = document.getElementById('connection_profiles');
-    return el ? Array.from(el.options).filter(o => o.value).map(o => ({ id: o.value, name: o.textContent.trim() })) : [];
+    const profiles = getContext().extensionSettings?.connectionManager?.profiles || extension_settings.connectionManager?.profiles || [];
+    return profiles.filter(p => p?.id).map(p => ({ id: p.id, name: p.name || p.id }));
 }
-function curProfile() { return document.getElementById('connection_profiles')?.value || ''; }
-async function switchProfile(id) {
-    const el = document.getElementById('connection_profiles');
-    if (!el || !id || el.value === id) return false;
-    el.value = id; el.dispatchEvent(new Event('change'));
-    await new Promise(r => setTimeout(r, 500)); return true;
+async function getProfileService() {
+    const service = getContext().ConnectionManagerRequestService;
+    if (service?.sendRequest) return service;
+    const module = await import('../../shared.js');
+    if (!module.ConnectionManagerRequestService?.sendRequest) throw new Error('연결 프로필 요청 기능을 사용할 수 없습니다. 실리태번을 업데이트해 주세요.');
+    return module.ConnectionManagerRequestService;
 }
 
 // ========== CSS INJECTION ==========
@@ -154,7 +235,7 @@ function hexToRgba(hex, a) {
     return `rgba(${parseInt(h.slice(0,2),16)},${parseInt(h.slice(2,4),16)},${parseInt(h.slice(4,6),16)},${a})`;
 }
 function processColor(v, c) { const hex = toHex(c); if (!v.tint) return hex; const a = readAlpha(v.css); return a >= 1 ? hex : hexToRgba(hex, a); }
-function injectColors(colors) {
+function renderInjection(colors) {
     if (!colors) { getStyleEl().textContent = ''; return; }
     colors = normalizeColors(colors);
     const vars = getVars();
@@ -167,11 +248,20 @@ function injectColors(colors) {
     if (varLines.length) css += `:root{${varLines.join('')}}\n`;
     if (directLines.length) css += directLines.join('\n');
     getStyleEl().textContent = css;
+}
+function injectColors(colors) {
+    renderInjection(colors);
+    if (!colors) return;
+    colors = normalizeColors(colors);
     currentColors = { ...colors };
+    activeSlot().colors = { ...colors };
+    activeSlot().appliedColors = { ...colors };
+    save();
 }
 function clearInjection() {
     const el = document.getElementById(STYLE_ID); if (el) el.textContent = '';
-    currentColors = null; s().activePresetId = null; save();
+    currentColors = null; activeSlot().activePresetId = null;
+    activeSlot().colors = null; activeSlot().appliedColors = null; save();
 }
 
 function normalizeColors(colors) {
@@ -261,60 +351,101 @@ function genHarmony(base, type) {
 
 // ========== AI GENERATION ==========
 function buildPrompt(mood, existing) {
-    const keys=getVars().map(v=>`"${v.key}"`).join(', ');
-    if(existing){return['You are a UI color palette designer.',`Current palette:\n${JSON.stringify(existing,null,2)}`,`Modify: "${mood}"`,
+    const vars = getVars(), keys = vars.map(v=>`"${v.key}"`).join(', ');
+    const descriptions = `Color roles: ${vars.map(v => `${v.key} = ${v.label}`).join('; ')}`;
+    const palette = existing && Object.fromEntries(vars.filter(v => existing[v.key]).map(v => [v.key, existing[v.key]]));
+    if(existing){return['You are a UI color palette designer.',descriptions,`Current palette:\n${JSON.stringify(palette,null,2)}`,`Modify: "${mood}"`,
         'Change only what asked. Keep cohesion.',`Return ONLY raw JSON with keys: ${keys}.`,'Hex #RRGGBB only. No rgba. No markdown.'].join('\n');}
-    return['You are a UI color palette designer.',`Mood: "${mood}"`,`Generate palette. Return ONLY raw JSON with keys: ${keys}.`,
+    return['You are a UI color palette designer.',descriptions,`Mood: "${mood}"`,`Generate palette. Return ONLY raw JSON with keys: ${keys}.`,
         'Hex #RRGGBB only. No rgba.',
         'Keep text readable against backgrounds.',
         'Default to bright, light palettes unless the mood clearly implies darkness.',
         'No markdown, no explanation. JSON only.'].join('\n');
 }
 async function generateAI(mood, existing) {
-    const cfg=s(), target=cfg.selectedProfile, orig=curProfile(); let switched=false;
-    try {
-        if(target&&target!==orig) switched=await switchProfile(target);
-        const ctx=getContext();
-        const prompt=buildPrompt(mood,existing);
-        let r=null;
-
-        // 1순위: generateRaw — 채팅 파이프라인/UI 표시 없이 조용히 생성
-        if(typeof ctx.generateRaw==='function'){
-            try{
-                // 신버전 ST: 객체 파라미터
-                r=await ctx.generateRaw({ prompt, quietToLoud:false });
-            }catch(e){
-                try{
-                    // 구버전 ST: 위치 파라미터 (prompt, api, instructOverride)
-                    r=await ctx.generateRaw(prompt, null, false);
-                }catch(e2){ r=null; }
-            }
-        }
-
-        // 2순위 폴백: generateQuietPrompt
-        if(!r && typeof ctx.generateQuietPrompt==='function'){
-            r=await ctx.generateQuietPrompt(prompt,false,false);
-        }
-
-        if(!r) throw new Error('생성 실패 (generateRaw/generateQuietPrompt 모두 실패)');
-        const m=r.match(/\{[\s\S]*\}/);
-        if(!m) throw new Error('JSON 없음');
-        const c=JSON.parse(m[0]);
-        if(!getVars().some(v=>c[v.key])) throw new Error('유효한 색상 없음');
-        return ensureContrast(normalizeColors(c));
-    } finally {
-        if(switched&&orig) await switchProfile(orig);
+    const target = s().selectedProfile;
+    const ctx = getContext();
+    const prompt = buildPrompt(mood, existing);
+    let response;
+    if (target) {
+        if (!getProfiles().some(p => p.id === target)) throw new Error('선택한 연결 프로필을 찾을 수 없습니다. 다른 프로필을 선택해 주세요.');
+        const service = await getProfileService();
+        response = await service.sendRequest(target, [{ role: 'user', content: prompt }], 4096,
+            { stream: false, extractData: true, includePreset: true });
+    } else if (typeof ctx.generateRaw === 'function') {
+        response = await ctx.generateRaw({ prompt, quietToLoud: false });
+    } else if (typeof ctx.generateQuietPrompt === 'function') {
+        response = await ctx.generateQuietPrompt(prompt, false, false);
+    } else {
+        throw new Error('현재 연결로 요청할 수 없습니다. 연결 프로필을 선택해 주세요.');
     }
+    const text = typeof response === 'string' ? response : response?.content;
+    if (!text) throw new Error('색상 생성 응답이 비어 있습니다.');
+    const match = text.match(/\{[\s\S]*\}/);
+    if (!match) throw new Error('응답에서 색상 JSON을 찾을 수 없습니다.');
+    const parsed = JSON.parse(match[0]);
+    const colors = Object.fromEntries(getVars().filter(v => /^#[0-9a-f]{6}$/i.test(parsed?.[v.key])).map(v => [v.key, parsed[v.key]]));
+    if (!Object.keys(colors).length) throw new Error('응답에 유효한 색상이 없습니다.');
+    return ensureContrast(normalizeColors(colors));
 }
 
 // ========== PRESETS ==========
-function savePreset(name,colors){ const id=Date.now().toString(36); s().presets.push({id,name,colors:normalizeColors(colors)}); s().activePresetId=id; save(); return id; }
-function deletePreset(id){ const d=s(); d.presets=d.presets.filter(p=>p.id!==id); if(d.activePresetId===id)d.activePresetId=null; save(); }
-function applyPreset(id){ const p=s().presets.find(p=>p.id===id); if(!p)return; injectColors(p.colors); s().activePresetId=id; save(); }
-function exportPresets(){ const b=new Blob([JSON.stringify(s().presets,null,2)],{type:'application/json'}); const a=document.createElement('a'); a.href=URL.createObjectURL(b); a.download='moodlight-presets.json'; a.click(); }
-function importPresets(file){ return new Promise((res,rej)=>{const r=new FileReader();r.onload=()=>{try{const d=JSON.parse(r.result);
-    if(!Array.isArray(d))throw new Error('형식오류');d.forEach(p=>{p.id=p.id||Date.now().toString(36)+Math.random().toString(36).slice(2,5);if(p.colors){p.colors=normalizeColors(p.colors);s().presets.push(p);}});
-    save();res(d.length);}catch(e){rej(e);}};r.onerror=()=>rej(new Error('읽기실패'));r.readAsText(file);});}
+function savePreset(name, colors) {
+    const slot = activeSlot(), id = makeId();
+    slot.presets.push({ id, name, colors: normalizeColors(colors) });
+    if (sameColors(slot.appliedColors, colors)) slot.activePresetId = id;
+    save(); return id;
+}
+function sameColors(a, b) { return !!a && !!b && getVars().every(v => a[v.key] === b[v.key]); }
+function deletePreset(id) {
+    const slot = activeSlot(); slot.presets = slot.presets.filter(p => p.id !== id);
+    if (slot.activePresetId === id) slot.activePresetId = null;
+    save();
+}
+function applyPreset(id) {
+    const slot = activeSlot(), preset = slot.presets.find(p => p.id === id);
+    if (!preset) return;
+    injectColors(preset.colors); slot.activePresetId = id; save();
+}
+function exportPresets() {
+    const slot = activeSlot();
+    const data = { format: 'moodlight-slot', version: 1, slot: { name: slot.name, theme: slot.theme, customVars: slot.customVars, disabledVars: slot.disabledVars, presets: slot.presets } };
+    const url = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' }));
+    const a = document.createElement('a'); a.href = url; a.download = 'moodlight-slot.json'; a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+async function importPresets(file) {
+    const slot = activeSlot();
+    const data = JSON.parse(await file.text());
+    const imported = Array.isArray(data) ? data : data?.format === 'moodlight-slot' && data.version === 1 ? data.slot?.presets : null;
+    if (!Array.isArray(imported)) throw new Error('무드등 프리셋 또는 슬롯 파일을 선택해 주세요.');
+    if (!Array.isArray(data) && data.slot.theme !== slot.theme) throw new Error('파일과 같은 종류의 테마 슬롯을 선택해 주세요.');
+    const keyMap = new Map();
+    if (!Array.isArray(data)) {
+        const defaults = DEFAULT_VARS.filter(v => !v.theme || v.theme === slot.theme);
+        for (const v of data.slot.customVars || []) {
+            if (!v || !/^--[a-zA-Z_][a-zA-Z0-9_-]*$/.test(v.css) || typeof v.key !== 'string') continue;
+            let target = [...defaults, ...slot.customVars].find(d => d.css === v.css);
+            if (!target) {
+                target = { key: `custom_${makeId().replaceAll('-', '')}`, css: v.css, label: String(v.label || v.css) };
+                slot.customVars.push(target);
+                if (data.slot.disabledVars?.includes(v.css)) slot.disabledVars.push(v.css);
+            }
+            keyMap.set(v.key, target.key);
+        }
+        if (Array.isArray(data.slot.disabledVars)) {
+            slot.disabledVars = getVars().filter(v => data.slot.disabledVars.includes(v.css)).map(v => v.css);
+        }
+    }
+    let count = 0;
+    for (const preset of imported) {
+        if (!preset?.colors || typeof preset.colors !== 'object') continue;
+        const colors = Object.fromEntries(Object.entries(preset.colors).filter(([, value]) => /^#[0-9a-f]{6}$/i.test(value)).map(([key, value]) => [keyMap.get(key) || key, value]));
+        if (!Object.keys(colors).length) continue;
+        slot.presets.push({ id: makeId(), name: String(preset.name || '무제'), colors: normalizeColors(colors) }); count++;
+    }
+    renderInjection(slot.appliedColors); save(); return count;
+}
 
 // ========== MODAL ==========
 function createModal() {
@@ -332,6 +463,10 @@ function createModal() {
   </div>
   <div class="ml-body">
     <div class="ml-section">
+      <div class="ml-slot-row"><span class="ml-field-label">테마 슬롯</span><select class="ml-slot-select ml-input" aria-label="테마 슬롯"></select><button class="ml-btn ml-slot-add-open" title="테마 슬롯 추가">+ 슬롯</button></div>
+      <div class="ml-slot-hint">현재 사용 중인 실리태번 테마에 맞는 슬롯을 선택해 주세요.</div>
+      <div class="ml-slot-add-row" hidden><input class="ml-input ml-slot-name" maxlength="50" placeholder="새 슬롯 이름" aria-label="새 슬롯 이름"/><button class="ml-btn ml-slot-add">추가</button><button class="ml-btn ml-slot-cancel">취소</button></div>
+      <div class="ml-profile-row"><span class="ml-field-label">연결 프로필</span><select class="ml-profile-select ml-input" aria-label="연결 프로필"></select></div>
       <div class="ml-tabs">
         <button class="ml-tab active" data-m="ai">AI 생성</button>
         <button class="ml-tab" data-m="image">이미지</button>
@@ -359,6 +494,20 @@ function createModal() {
     // Close
     bd.querySelector('.ml-close').onclick = closeModal;
     bd.onclick = e => { if (e.target === bd) closeModal(); };
+    bd.addEventListener('click', e => {
+        if (busy && !e.target.closest('.ml-close, .ml-vars-back') && e.target !== bd) {
+            e.preventDefault(); e.stopImmediatePropagation();
+        }
+    }, true);
+
+    bd.querySelector('.ml-slot-select').onchange = e => { if (!switchSlot(e.target.value)) e.target.value = s().activeSlotId; };
+    const slotRow = bd.querySelector('.ml-slot-add-row'), slotName = bd.querySelector('.ml-slot-name');
+    bd.querySelector('.ml-slot-add-open').onclick = () => { slotRow.hidden = false; slotName.focus(); };
+    bd.querySelector('.ml-slot-cancel').onclick = () => { slotRow.hidden = true; slotName.value = ''; };
+    const onAddSlot = () => { if (addSlot(slotName.value)) { slotRow.hidden = true; slotName.value = ''; } };
+    bd.querySelector('.ml-slot-add').onclick = onAddSlot;
+    slotName.onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); onAddSlot(); } };
+    bindProfileSelect(bd.querySelector('.ml-profile-select'));
 
     // Tabs
     bd.querySelectorAll('.ml-tab').forEach(t => t.onclick = () => {
@@ -370,11 +519,11 @@ function createModal() {
     // AI
     const mood = bd.querySelector('.ml-mood'), genBtn = bd.querySelector('.ml-gen');
     async function onGen() {
-        if (!mood.value.trim()) return; genBtn.disabled = true;
+        if (!mood.value.trim() || busy) return; setBusy(true);
         const ref = !!currentColors; setStatus(`<span class="ml-spinner"></span>${ref?'수정':'생성'} 중...`, bd);
         try { const c = await generateAI(mood.value.trim(), ref ? currentColors : null);
             currentColors = c; renderColors(c, bd); bd.querySelector('.ml-actions').style.display = 'flex'; setStatus('', bd); updateGenBtn();
-        } catch(e) { setStatus(`⚠ ${e.message}`, bd); } genBtn.disabled = false;
+        } catch(e) { setStatus(`⚠ ${e.message}`, bd); } finally { setBusy(false); }
     }
     genBtn.onclick = onGen;
     mood.onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); onGen(); } };
@@ -384,9 +533,9 @@ function createModal() {
     let selFile = null;
     fileIn.onchange = () => { if(fileIn.files.length){selFile=fileIn.files[0];dropTxt.textContent=selFile.name;extBtn.disabled=false;} };
     extBtn.onclick = async () => {
-        if(!selFile)return; extBtn.disabled=true; setStatus('<span class="ml-spinner"></span>추출 중...',bd);
+        if(!selFile || busy)return; setBusy(true); setStatus('<span class="ml-spinner"></span>추출 중...',bd);
         try{ const c=await extractFromImage(selFile); currentColors=c; renderColors(c,bd); bd.querySelector('.ml-actions').style.display='flex'; setStatus('',bd); updateGenBtn();
-        }catch(e){setStatus(`⚠ ${e.message}`,bd);} extBtn.disabled=false;
+        }catch(e){setStatus(`⚠ ${e.message}`,bd);}finally{setBusy(false);}
     };
 
     // Harmony
@@ -405,27 +554,30 @@ function createModal() {
     // Export/Import
     bd.querySelector('.ml-export').onclick=exportPresets;
     bd.querySelector('.ml-import input').onchange=async e=>{
-        const f=e.target.files[0];if(!f)return;
-        try{const n=await importPresets(f);setStatus(`${n}개 가져옴`,bd);renderPresets(bd);}catch(er){setStatus(`⚠ ${er.message}`,bd);}e.target.value='';
+        const f=e.target.files[0];if(!f || busy)return;
+        setBusy(true);
+        try{const n=await importPresets(f);setStatus(`${n}개 가져왔습니다.`,bd);renderPresets(bd);renderVars(bd);if(currentColors)renderColors(currentColors,bd);}catch(er){setStatus(`⚠ ${er.message}`,bd);}finally{e.target.value='';setBusy(false);}
     };
 
     // Variable Manager
     bd.querySelector('.ml-vars-open').onclick=()=>{bd.querySelector('.ml-vars-panel').classList.add('open');renderVars(bd);};
     bd.querySelector('.ml-vars-back').onclick=()=>{bd.querySelector('.ml-vars-panel').classList.remove('open');};
     bd.querySelector('.ml-var-add-btn').onclick=()=>{
-        const ci=bd.querySelector('.ml-var-css'),li=bd.querySelector('.ml-var-label');
-        if(!ci.value.trim().startsWith('--')){setStatus('⚠ --로 시작해야 합니다',bd);return;}
-        if(addVar(ci.value.trim(),li.value.trim())){ci.value='';li.value='';renderVars(bd);}
+        const ci=bd.querySelector('.ml-var-add .ml-var-css'),li=bd.querySelector('.ml-var-add .ml-var-label');
+        ci.setCustomValidity('');
+        if(addVar(ci.value.trim(),li.value.trim())){ci.value='';li.value='';renderVars(bd);if(currentColors)renderColors(currentColors,bd);}
+        else { ci.setCustomValidity('--로 시작하는 영문 변수명을 입력해 주세요. 이미 등록된 변수는 추가할 수 없습니다.'); ci.reportValidity(); }
     };
 
     document.documentElement.appendChild(bd);
     modalEl = bd;
+    refreshSlotUI(bd); populateProfiles();
     return bd;
 }
 
 function renderColors(colors, ct) {
     const el = ct.querySelector('.ml-colors'); el.innerHTML = '';
-    const hexArea = ct.querySelector('.ml-hex-area');
+    activeSlot().colors = { ...colors }; save();
     const hexPreview = ct.querySelector('.ml-hex-preview');
     const hexPicker = ct.querySelector('.ml-hex-picker');
     const hexLabel = ct.querySelector('.ml-hex-label');
@@ -513,11 +665,11 @@ function renderColors(colors, ct) {
 }
 
 function renderPresets(ct) {
-    const el = ct.querySelector('.ml-preset-list'), presets = s().presets, aid = s().activePresetId;
+    const el = ct.querySelector('.ml-preset-list'), presets = activeSlot().presets, aid = activeSlot().activePresetId;
     if (!presets.length) { el.innerHTML = '<div class="ml-empty">프리셋 없음</div>'; return; }
     el.innerHTML = '';
     for (const p of presets) {
-        const active = p.id === aid, item = document.createElement('div');
+        const active = p.id === aid && sameColors(activeSlot().appliedColors, p.colors), item = document.createElement('div');
         item.className = 'ml-preset' + (active ? ' active' : '');
 
         const sw = document.createElement('div'); sw.className = 'ml-preset-swatches';
@@ -575,22 +727,40 @@ function renderVars(ct) {
         info.append(lb, cs);
 
         item.append(tg, info);
-        if (v.custom) { const d = document.createElement('button'); d.className='ml-var-del'; d.textContent='✕'; d.onclick=()=>{removeVar(v.css);renderVars(ct);}; item.appendChild(d); }
+        if (v.custom) { const d = document.createElement('button'); d.className='ml-var-del'; d.textContent='✕'; d.onclick=()=>{removeVar(v.css);renderVars(ct);if(currentColors)renderColors(currentColors,ct);}; item.appendChild(d); }
         el.appendChild(item);
     }
 }
 
-function setStatus(h, ct) { ct.querySelector('.ml-status').innerHTML = h; }
+function setStatus(h, ct) {
+    const el = ct.querySelector('.ml-status');
+    el.replaceChildren();
+    const spinner = '<span class="ml-spinner"></span>';
+    if (h.startsWith(spinner)) {
+        const icon = document.createElement('span'); icon.className = 'ml-spinner'; el.appendChild(icon); h = h.slice(spinner.length);
+    }
+    el.appendChild(document.createTextNode(h));
+}
 function updateGenBtn() { if(!modalEl)return; const b=modalEl.querySelector('.ml-gen'); if(b)b.textContent=currentColors?'수정':'생성'; }
-function openModal() { const m=createModal(); renderPresets(m); updateGenBtn(); requestAnimationFrame(()=>m.classList.add('active')); }
+function openModal() { const m=createModal(); populateProfiles(); renderPresets(m); updateGenBtn(); requestAnimationFrame(()=>m.classList.add('active')); }
 function closeModal() { if(modalEl)modalEl.classList.remove('active'); }
 
 // ========== SETTINGS UI ==========
 function populateProfiles() {
-    const el=document.getElementById('moodlight-profile-select'); if(!el)return;
     const ps=getProfiles(), sv=s().selectedProfile;
-    el.innerHTML='<option value="">현재 연결 사용</option>';
-    ps.forEach(p=>{const o=document.createElement('option');o.value=p.id;o.textContent=p.name;if(p.id===sv)o.selected=true;el.appendChild(o);});
+    document.querySelectorAll('.ml-profile-select').forEach(el => {
+        el.innerHTML='<option value="">현재 연결 사용</option>';
+        ps.forEach(p=>{const o=document.createElement('option');o.value=p.id;o.textContent=p.name;el.appendChild(o);});
+        if (sv && !ps.some(p => p.id === sv)) {
+            const option = document.createElement('option'); option.value = sv; option.textContent = '저장된 프로필을 찾을 수 없습니다'; el.appendChild(option);
+        }
+        el.value = sv;
+    });
+}
+function bindProfileSelect(el) {
+    el.onchange = () => { s().selectedProfile = el.value; save(); populateProfiles(); };
+    el.addEventListener('focus', populateProfiles);
+    el.addEventListener('pointerdown', populateProfiles);
 }
 function createSettingsUI() {
     $('#extensions_settings2').append(`
@@ -598,18 +768,23 @@ function createSettingsUI() {
   <div class="inline-drawer-toggle inline-drawer-header"><b>MoodLight</b><div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div></div>
   <div class="inline-drawer-content">
     <label style="font-size:11px">연결 프로필</label>
-    <select id="moodlight-profile-select" style="width:100%"></select>
+    <select id="moodlight-profile-select" class="ml-profile-select" style="width:100%"></select>
     <button class="moodlight-open-btn menu_button" style="width:auto;padding:4px 12px;">MoodLight 열기</button>
   </div>
 </div>`);
     populateProfiles();
-    $('#moodlight-profile-select').on('change',function(){s().selectedProfile=$(this).val();save();});
+    bindProfileSelect(document.getElementById('moodlight-profile-select'));
     $('#moodlight-settings .moodlight-open-btn').on('click',openModal);
+    const ctx = getContext();
+    for (const name of ['APP_READY', 'SETTINGS_LOADED', 'CONNECTION_PROFILE_CREATED', 'CONNECTION_PROFILE_UPDATED', 'CONNECTION_PROFILE_DELETED']) {
+        if (ctx.eventTypes?.[name]) ctx.eventSource?.on(ctx.eventTypes[name], populateProfiles);
+    }
 }
 
 // ========== INIT ==========
 (function(){
     loadSettings(); createSettingsUI();
-    const cfg=s();
-    if(cfg.activePresetId){const p=cfg.presets.find(x=>x.id===cfg.activePresetId);if(p){injectColors(p.colors);currentColors={...p.colors};}}
+    const slot = activeSlot();
+    currentColors = slot.colors ? { ...slot.colors } : null;
+    renderInjection(slot.appliedColors);
 })();
