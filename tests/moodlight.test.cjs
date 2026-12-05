@@ -5,11 +5,13 @@ const path = require('node:path');
 const { JSDOM } = require('jsdom');
 
 const source = fs.readFileSync(path.join(__dirname, '../index.js'), 'utf8').replace(/^import .*;\n/gm, '');
+const themeSource = fs.readFileSync(path.join(__dirname, '../theme-import.js'), 'utf8').replace(/^export /gm, '');
 const clone = value => JSON.parse(JSON.stringify(value));
 
-function boot({ settings = {}, profiles = [], theme = 'iRiver Fog Gray Highlighter', sendRequest, generateRaw } = {}) {
+function boot({ settings = {}, profiles = [], theme = 'iRiver Fog Gray Highlighter', themeCss, sendRequest, generateRaw } = {}) {
     const dom = new JSDOM('<html><head><style>.mes_text q { border: 0; }</style><style id="moodlight-override-style">.mes_text q { border-left: 1px solid red !important; border-right: 1px solid red !important; }</style></head><body><div id="extensions_settings2"></div><div class="mes_text"><q>대사</q></div></body></html>', { runScripts: 'outside-only', url: 'http://localhost' });
     const w = dom.window, events = new Map();
+    if (themeCss) w.document.querySelector('head style').textContent = themeCss;
     w.structuredClone = structuredClone;
     w.settings = { moodlight: clone(settings), connectionManager: { profiles, selectedProfile: 'rp-profile' } };
     w.ctx = {
@@ -24,9 +26,9 @@ function boot({ settings = {}, profiles = [], theme = 'iRiver Fog Gray Highlight
         append: html => w.document.querySelector(selector).insertAdjacentHTML('beforeend', html),
         on: (name, fn) => w.document.querySelectorAll(selector).forEach(el => el.addEventListener(name, fn)),
     });
-    w.eval('const extension_settings=window.settings;const getContext=()=>window.ctx;function saveSettingsDebounced(){}\n' + source + `
+    w.eval('const extension_settings=window.settings;const getContext=()=>window.ctx;function saveSettingsDebounced(){}\n' + themeSource + '\n' + source + `
         window.api = { s, activeSlot, switchSlot, addSlot, getVars, isEnabled, toggleVar, addVar, removeVar, injectColors, clearInjection, createModal,
-            generateAI, getProfiles, populateProfiles, savePreset, applyPreset, importPresets, exportPresets, setBusy, loadSettings,
+            generateAI, getProfiles, populateProfiles, savePreset, applyPreset, importPresets, exportPresets, setBusy, loadSettings, analyzeThemeFile, createThemeSlot, showThemePreview,
             colors: () => currentColors,
             draft: colors => { currentColors = colors; if (modalEl) renderColors(colors, modalEl); },
             render: () => renderColors(currentColors, modalEl) };
@@ -50,7 +52,9 @@ test('legacy palettes survive migration and iRiver never receives Mac borders', 
     api.switchSlot('macretro');
     assert.ok(api.getVars().some(v => v.key === 'macHlLine'));
     assert.ok(!api.getVars().some(v => v.key === 'iriver13hl'));
-    assert.ok(app.css().includes('border-left-color: #112233'));
+    assert.ok(app.css().includes('--accentColor:#112233'));
+    assert.ok(app.css().includes('--buttonFill:#445566'));
+    assert.ok(!app.css().includes('border-left'));
     assert.ok(!app.css().includes('1px solid'));
     assert.equal(app.w.getComputedStyle(q('.mes_text q')).borderLeftWidth, '0px');
     api.loadSettings(); assert.equal(api.s().slots.length, 2);
@@ -197,5 +201,136 @@ test('custom slots work on HTTP hosts without crypto.randomUUID', () => {
     assert.equal(app.api.addVar('--my-color', '색상'), true);
     const first = app.api.activeSlot().id; app.api.addSlot('또 다른 슬롯');
     assert.notEqual(app.api.activeSlot().id, first);
+    app.close();
+});
+
+test('macRetro controls use the supplied theme variables with Korean names and preserve translucent colors and shadow geometry', () => {
+    const app = boot({ theme: 'macRetro UI', themeCss: `
+        :root { --utilityColor: rgba(0,0,0,0.5); --accentColorOverlay: color(srgb 0.2 0.4 0.6 / 0.05); --crimson-hover: rgba(30,60,90,0.1); }
+        .mes_text q { border-left: 1px solid black; border-right: 1px solid black; }
+    ` });
+    const { api } = app;
+    assert.equal(api.activeSlot().id, 'macretro');
+    api.injectColors(palette(api));
+    const names = Object.fromEntries(api.getVars().map(v => [v.css, v.label]));
+    assert.equal(names['--buttonFill'], '버튼·입력칸 배경');
+    assert.equal(names['--navBackgroundColor'], '상단·입력줄 배경');
+    assert.equal(names['--menuBackgroundColor'], '메뉴·설정창 배경');
+    assert.equal(names['--scrollBarColor'], '스크롤·조절 손잡이');
+    assert.ok(app.css().includes('--utilityColor:rgba(18,52,86,0.5)'));
+    assert.ok(app.css().includes('--accentColorOverlay:rgba(18,52,86,0.05)'));
+    assert.ok(app.css().includes('--crimson-hover:rgba(18,52,86,0.1)'));
+    assert.ok(app.css().includes('--boxShadowSubtle: 2px 2px 0px #123456'));
+    assert.ok(app.css().includes('--boxShadowSubtleAlt: 2px 2px 0px #123456'));
+    assert.equal(app.w.getComputedStyle(app.q('.mes_text q')).borderLeftWidth, '1px');
+    for (const slot of ['macretro', 'iriver']) {
+        api.switchSlot(slot); api.createModal();
+        assert.ok(api.getVars().every(v => /[가-힣]/.test(v.label) && !/[a-z]/i.test(v.label)));
+        assert.ok(!app.q('.ml-vars-list').textContent.includes('--'));
+    }
+    assert.ok(!app.css().includes('--accentColor'));
+    app.close();
+});
+
+test('old palettes expose new Mac controls without applying them just by opening the editor', () => {
+    const app = boot({ theme: 'macRetro UI', settings: { presets: [{ id: 'old', name: '기존', colors: { macHlLine: '#112233', macPromptBg: '#eeeeee' } }], activePresetId: 'old' }, themeCss: ':root { --accentColorOverlay: color(srgb 0.2 0.4 0.6 / 0.05); --scrollBarColor: #abcdef; }' });
+    const before = app.css(); app.api.createModal();
+    assert.ok(app.q('[data-key="macOverlay"]'));
+    assert.ok(app.q('[data-key="macScroll"]'));
+    assert.equal(app.api.colors().macOverlay, '#336699');
+    assert.equal(app.api.colors().macScroll, '#abcdef');
+    assert.equal(app.css(), before);
+    app.close();
+});
+
+test('new built-in variables adopt existing custom colors and disabled state without duplicate controls', () => {
+    const legacy = { presets: [{ id: 'p', name: '이전 색', colors: { custom_scroll: '#abcdef' } }], activePresetId: 'p', customVars: [{ key: 'custom_scroll', css: '--scrollBarColor', label: 'Scroll' }], disabledVars: ['--scrollBarColor'] };
+    const app = boot({ settings: legacy, theme: 'macRetro UI' });
+    assert.equal(app.api.colors().macScroll, '#abcdef');
+    assert.equal(app.api.activeSlot().presets[0].colors.macScroll, '#abcdef');
+    assert.equal(app.api.getVars().filter(v => v.css === '--scrollBarColor').length, 1);
+    assert.equal(app.api.isEnabled('--scrollBarColor'), false);
+    assert.ok(!app.css().includes('--scrollBarColor:'));
+    app.api.loadSettings(); assert.equal(app.api.colors().macScroll, '#abcdef');
+    app.close();
+});
+
+test('mobile profile focus return does not discard a pending selection or recreate its options', () => {
+    const app = boot({ settings: { selectedProfile: 'deleted-profile' }, profiles: [{ id: 'a', name: '첫 연결' }, { id: 'b', name: '다른 연결' }] });
+    app.api.createModal();
+    const select = app.q('.ml-modal .ml-profile-select'), option = select.options[2];
+    select.value = 'b';
+    select.dispatchEvent(new app.w.Event('focus'));
+    select.dispatchEvent(new app.w.Event('pointerdown'));
+    assert.equal(select.value, 'b'); assert.equal(select.options[2], option);
+    select.dispatchEvent(new app.w.Event('input'));
+    select.dispatchEvent(new app.w.Event('change'));
+    assert.equal(app.api.s().selectedProfile, 'b');
+    assert.equal(app.q('#moodlight-profile-select').value, 'b');
+    assert.equal(select.options[2], option);
+    app.api.populateProfiles(); assert.equal(select.value, 'b');
+    const reloaded = boot({ settings: clone(app.api.s()), profiles: [{ id: 'b', name: '다른 연결' }] });
+    reloaded.api.createModal(); assert.equal(reloaded.q('.ml-modal .ml-profile-select').value, 'b');
+    reloaded.close(); app.close();
+});
+
+test('theme analysis resolves references, skips layout and scoped declarations, and never installs uploaded CSS', () => {
+    const app = boot(), before = app.css(), slots = app.api.s().slots.length;
+    const data = { name: '테스트 테마', main_text_color: 'rgb(10,20,30)', border_color: '#112233', custom_css: `
+        @import url(https://example.invalid/never.css);
+        :root { --base: #123456; --alias: var(--base); --fallback: var(--missing, rgba(10,20,30,0.2)); --shadow: 2px 2px 0px var(--base); --size: 48px; --cycle-a: var(--cycle-b); --cycle-b: var(--cycle-a); --image: url(https://example.invalid/image); }
+        .only-here { --local: red; } @media (max-width: 600px) { :root { --mobile-only: blue; } }
+        body { background-image: url(https://example.invalid/never.png); }
+    ` };
+    const result = app.api.analyzeThemeFile(data);
+    assert.equal(result.entries.find(e => e.css === '--alias').color, '#123456');
+    assert.equal(result.entries.find(e => e.css === '--fallback').fixedAlpha, 0.2);
+    assert.equal(result.entries.find(e => e.css === '--shadow').shadowGeometry, '2px 2px 0px');
+    for (const key of ['--size', '--cycle-a', '--cycle-b', '--local', '--mobile-only', '--image']) assert.ok(result.skipped.some(e => e.css === key));
+    assert.equal(app.css(), before); assert.equal(app.api.s().slots.length, slots);
+    assert.equal(app.w.document.querySelector('link'), null);
+    app.api.createThemeSlot(result);
+    assert.equal(app.api.activeSlot().theme, 'imported'); assert.equal(app.api.activeSlot().appliedColors, null);
+    assert.equal(app.api.getVars().length, result.entries.length);
+    app.api.injectColors(app.api.colors());
+    assert.ok(app.css().includes('2px 2px 0px #123456'));
+    assert.ok(app.css().includes('rgba(10,20,30,0.2)'));
+    assert.ok(!app.css().includes('url(')); assert.ok(!app.css().includes('48px'));
+    const settings = clone(app.api.s()), reload = boot({ settings });
+    assert.equal(reload.api.getVars().length, result.entries.length);
+    assert.ok(reload.css().includes('2px 2px 0px #123456'));
+    reload.close(); app.close();
+});
+
+test('theme preview permits Korean names and exclusions, creates an original-color preset, and preserves alpha on palette import', async () => {
+    const app = boot(); app.api.createModal();
+    const result = app.api.analyzeThemeFile({ name: '가져온 테마', main_text_color: '#112233', custom_css: ':root { --bg: rgba(100,120,140,0.3); --line: red; }' });
+    app.api.showThemePreview(result, app.q('.moodlight-backdrop'));
+    const row = app.q('.ml-theme-entry');
+    change(app.w, row.querySelector('.ml-input'), '내 배경');
+    const second = app.w.document.querySelectorAll('.ml-theme-entry')[1];
+    second.querySelector('input[type="checkbox"]').checked = false;
+    second.querySelector('input').dispatchEvent(new app.w.Event('change'));
+    app.q('.ml-theme-preview .ml-input-row button').click();
+    assert.equal(app.api.activeSlot().presets[0].name, '원본 색상');
+    assert.equal(app.api.getVars().length, 2);
+    assert.ok(app.api.getVars().some(v => v.label === '내 배경'));
+    const exported = { format: 'moodlight-slot', version: 2, slot: clone(app.api.activeSlot()) };
+    const dest = boot(); dest.api.createThemeSlot(dest.api.analyzeThemeFile({ name: '다른 테마', main_text_color: '#ffffff' }));
+    await dest.api.importPresets({ text: async () => JSON.stringify(exported) });
+    assert.equal(dest.api.getVars().find(v => v.css === '--bg').fixedAlpha, 0.3);
+    dest.close(); app.close();
+});
+
+test('theme color mixtures and dependent aliases preserve their actual opacity', () => {
+    const app = boot();
+    const result = app.api.analyzeThemeFile({ name: '혼합색', border_color: '#bfc1be', custom_css: `
+        :root, html { --line: color-mix(in srgb, var(--SmartThemeBorderColor) 62%, transparent 38%); --track: var(--line); --shadow: 2px 2px 0px var(--line); }
+    ` });
+    assert.equal(result.entries.find(e => e.css === '--track').color, '#bfc1be');
+    assert.equal(result.entries.find(e => e.css === '--track').fixedAlpha, 0.62);
+    app.api.createThemeSlot(result); app.api.injectColors(app.api.colors());
+    assert.ok(app.css().includes('--track:rgba(191,193,190,0.62)'));
+    assert.ok(app.css().includes('--shadow:2px 2px 0px rgba(191,193,190,0.62)'));
     app.close();
 });

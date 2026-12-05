@@ -129,6 +129,16 @@
 
 .ml-slot-add-row[hidden] { display: none; }
 
+.ml-theme-upload { display: block; text-align: center; margin-bottom: 10px; }
+.ml-theme-preview[hidden] { display: none; }
+.ml-theme-preview { display: flex; flex-direction: column; gap: 10px; padding: 10px; margin-bottom: 10px; border: 1px solid #ddd; border-radius: 8px; }
+.ml-theme-summary, .ml-theme-preview summary { font-size: 11px; line-height: 1.5; color: #555; }
+.ml-theme-entries { max-height: 210px; overflow-y: auto; }
+.ml-theme-entry { display: flex; align-items: center; gap: 6px; margin-bottom: 6px; }
+.ml-theme-entry input[type="checkbox"], .ml-theme-entry .ml-preset-dot { flex-shrink: 0; }
+.ml-theme-skipped { max-height: 120px; overflow-y: auto; font-size: 10px; line-height: 1.5; overflow-wrap: anywhere; color: #888; }
+.ml-theme-preview .ml-slot-hint { margin: 0; }
+
 .ml-slot-hint {
     margin: -4px 0 10px;
     font-size: 10px;
@@ -316,6 +326,8 @@
 }
 
 .ml-color-label {
+    max-width: 100%;
+    overflow-wrap: anywhere;
     font-size: 9px;
     color: #999;
     text-align: center;
@@ -690,6 +702,13 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+}
+
+.ml-var-description {
+    font-size: 10px;
+    line-height: 1.4;
+    color: #888;
+    white-space: normal;
 }
 
 .ml-var-del {
