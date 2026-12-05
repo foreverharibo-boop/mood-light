@@ -342,7 +342,7 @@ function createModal() {
       <div class="ml-mode" data-m="harmony" style="display:none"><div class="ml-harmony-row"><div class="ml-base-wrap"><div class="ml-base-swatch" style="background:#6C8EBF"></div><input type="color" class="ml-base-picker" value="#6C8EBF"/></div><select class="ml-harmony-select">${HARMONY_TYPES.map(h=>`<option value="${h.id}">${h.label}</option>`).join('')}</select><button class="ml-btn ml-harm-gen">생성</button></div></div>
       <div class="ml-status"></div>
       <div class="ml-colors"></div>
-      <div class="ml-hex-area"><div class="ml-hex-preview"></div><span class="ml-hex-label">-</span><input class="ml-hex-input" maxlength="7" placeholder="#000000" value=""/></div>
+      <div class="ml-hex-area"><div class="ml-hex-preview"><input type="color" class="ml-hex-picker" aria-label="선택한 항목의 색상 변경" title="색상 변경"/></div><span class="ml-hex-label">-</span><input class="ml-hex-input" maxlength="7" placeholder="#000000" value=""/></div>
       <div class="ml-actions" style="display:none"><button class="ml-btn" data-a="apply">적용</button><button class="ml-btn" data-a="save">저장</button><button class="ml-btn" data-a="reset">초기화</button></div>
     </div>
     <div class="ml-section">
@@ -427,33 +427,47 @@ function renderColors(colors, ct) {
     const el = ct.querySelector('.ml-colors'); el.innerHTML = '';
     const hexArea = ct.querySelector('.ml-hex-area');
     const hexPreview = ct.querySelector('.ml-hex-preview');
+    const hexPicker = ct.querySelector('.ml-hex-picker');
     const hexLabel = ct.querySelector('.ml-hex-label');
     const hexInput = ct.querySelector('.ml-hex-input');
-    let selectedKey = null;
 
     function selectSwatch(v, swEl) {
         el.querySelectorAll('.ml-color-swatch').forEach(s => s.classList.remove('selected'));
         swEl.classList.add('selected');
-        selectedKey = v.key;
         hexInput.dataset.key = v.key;
         const hex = toHex(currentColors[v.key] || '#888888');
         hexPreview.style.background = hex;
+        hexPicker.value = hex;
+        hexPicker.setAttribute('aria-label', `${v.label} 색상 변경`);
         hexLabel.textContent = v.label;
         hexInput.value = hex.toUpperCase();
     }
+
+    // Keep both pickers, the hex field, and the selected swatch in sync.
+    function updateColor(key, val) {
+        if (!key || !currentColors || !/^#[0-9A-Fa-f]{6}$/.test(val)) return;
+        currentColors[key] = val;
+        const sw = Array.from(el.querySelectorAll('.ml-color-swatch')).find(sw => sw.dataset.key === key);
+        if (sw) {
+            sw.style.background = val;
+            sw.querySelector('input[type="color"]').value = val;
+        }
+        if (hexInput.dataset.key === key) {
+            hexPreview.style.background = val;
+            hexPicker.value = val;
+            hexInput.value = val.toUpperCase();
+        }
+        injectColors(currentColors);
+    }
+
+    hexPicker.oninput = hexPicker.onchange = () => updateColor(hexInput.dataset.key, hexPicker.value);
 
     // hex 입력 이벤트
     hexInput.oninput = () => {
         const key = hexInput.dataset.key;
         let val = hexInput.value.trim();
         if (!val.startsWith('#')) val = '#' + val;
-        if (/^#[0-9A-Fa-f]{6}$/.test(val) && key && currentColors) {
-            currentColors[key] = val;
-            hexPreview.style.background = val;
-            const sw = el.querySelector(`.ml-color-swatch[data-key="${key}"]`);
-            if (sw) sw.style.background = val;
-            injectColors(currentColors);
-        }
+        updateColor(key, val);
     };
 
     for (const v of getVars()) {
@@ -469,15 +483,7 @@ function renderColors(colors, ct) {
 
         // 컬러피커는 더블클릭/롱프레스로
         const pk = document.createElement('input'); pk.type = 'color'; pk.value = toHex(c);
-        pk.oninput = () => {
-            sw.style.background = pk.value;
-            currentColors[v.key] = pk.value;
-            if (hexInput.dataset.key === v.key) {
-                hexPreview.style.background = pk.value;
-                hexInput.value = pk.value.toUpperCase();
-            }
-            injectColors(currentColors);
-        };
+        pk.oninput = pk.onchange = () => updateColor(v.key, pk.value);
         // 피커는 숨기고 더블클릭으로만 열기
         pk.style.pointerEvents = 'none';
         sw.appendChild(pk);
