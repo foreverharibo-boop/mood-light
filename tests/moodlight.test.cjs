@@ -29,7 +29,7 @@ function boot({ settings = {}, profiles = [], theme = 'iRiver Fog Gray Highlight
     w.eval('const extension_settings=window.settings;const getContext=()=>window.ctx;function saveSettingsDebounced(){}\n' + themeSource + '\n' + source + `
         window.api = { s, activeSlot, switchSlot, addSlot, getVars, isEnabled, toggleVar, addVar, removeVar, injectColors, clearInjection, createModal,
             generateAI, getProfiles, populateProfiles, savePreset, applyPreset, importPresets, exportPresets, setBusy, loadSettings, analyzeThemeFile, createThemeSlot, showThemePreview,
-            colors: () => currentColors, report: () => lastApplicationReport, analyzeSlotFile, analyzeCurrentTheme, applicationReport,
+            colors: () => currentColors, report: () => lastApplicationReport, analyzeSlotFile, analyzeCurrentTheme, applicationReport, parseThemeColor, deleteSlot,
             draft: colors => { currentColors = colors; if (modalEl) renderColors(colors, modalEl); },
             render: () => renderColors(currentColors, modalEl) };
     `);
@@ -425,7 +425,7 @@ test('fallback cleanup preserves later host writes and exported diagnostics repo
     app.w.URL.createObjectURL = () => 'blob:diagnostic'; app.w.URL.revokeObjectURL = () => {};
     app.w.HTMLAnchorElement.prototype.click = () => {};
     app.api.exportPresets();
-    assert.equal(exported.diagnostics.current.version, '1.4.0');
+    assert.equal(exported.diagnostics.current.version, '1.4.1');
     assert.deepEqual(exported.diagnostics.current.mismatched, ['--main']);
     assert.equal(exported.diagnostics.lastApply.mismatched.length, 0);
     app.api.switchSlot('iriver'); // Imported slot was added beside the two built-in slots.
@@ -510,5 +510,62 @@ test('diagnostics distinguish matching root variables from element rules that us
     const rule = report.matchingRules.elements.find(e => e.selector === '#top-bar').rules.find(r => r.source === 'custom-style');
     assert.equal(rule.declarations['background-color'].value, 'rgb(255, 250, 244)');
     assert.equal(rule.declarations['background-color'].priority, 'important');
+    app.close();
+});
+
+test('ordinary palette edits verify colors without adding temporary elements or rereading every color through DOM', () => {
+    const app = boot(); app.api.createModal();
+    const variables = Array.from({ length: 55 }, (_, i) => ({ css: `--color${i}`, value: '#776890' }));
+    app.api.createThemeSlot(app.api.analyzeSlotFile({ variables }));
+    app.api.injectColors(app.api.colors());
+    let reads = 0;
+    const real = app.w.getComputedStyle.bind(app.w); app.w.getComputedStyle = (...args) => { reads++; return real(...args); };
+    const observer = new app.w.MutationObserver(() => {}); observer.observe(app.w.document.body, { childList: true, subtree: true });
+    app.api.injectColors({ ...app.api.colors(), [app.api.getVars()[0].key]: '#0088ff' });
+    assert.ok(reads < 15, `computed style reads: ${reads}`);
+    assert.equal(observer.takeRecords().filter(record => [...record.addedNodes].some(node => node.tagName === 'SPAN')).length, 0);
+    observer.disconnect();
+    assert.equal(app.api.report().mismatched.length, 0);
+    app.close();
+});
+
+test('fast color parsing preserves alpha and percentage channels and rejects malformed syntax', () => {
+    const app = boot();
+    for (const [input, color, alpha] of [ ['#abcd', '#aabbcc', 221 / 255], ['rgb(100% 0% 50% / 25%)', '#ff0080', 0.25], ['rgba(1, 2, 3, .4)', '#010203', 0.4], ['color(srgb 1 .5 0 / .2)', '#ff8000', 0.2] ]) {
+        const actual = app.api.parseThemeColor(input);
+        assert.equal(actual.color, color); assert.ok(Math.abs(actual.alpha - alpha) < 0.0001);
+    }
+    for (const input of ['rgb(1 2 3 .4)', 'rgb(1, 2 / 3)', 'rgb(1, 2, 3, 4, 5)', 'inherit', 'initial', 'var(--x)']) assert.equal(app.api.parseThemeColor(input), null, input);
+    app.close();
+});
+
+test('custom slot deletion requires the UI confirmation and preserves other slots, colors and presets', () => {
+    const app = boot(); app.api.createModal();
+    assert.equal(app.q('.ml-slot-delete-open').hidden, true);
+    assert.equal(app.api.deleteSlot('iriver'), false);
+    app.api.injectColors(palette(app.api)); const id = app.api.savePreset('보존할 색', app.api.colors());
+    const before = clone(app.api.activeSlot());
+    app.api.addSlot('삭제할 슬롯'); const removedId = app.api.activeSlot().id;
+    app.api.injectColors(palette(app.api)); app.api.savePreset('지워질 색', app.api.colors());
+    app.q('.ml-slot-delete-open').click();
+    assert.equal(app.q('.ml-slot-delete-row').hidden, false);
+    app.q('.ml-slot-delete-cancel').click();
+    assert.equal(app.api.activeSlot().id, removedId);
+    app.q('.ml-slot-delete-open').click(); app.q('.ml-slot-delete-confirm').click();
+    assert.ok(!app.api.s().slots.some(slot => slot.id === removedId));
+    app.api.switchSlot('iriver');
+    assert.equal(app.api.activeSlot().presets[0].id, id);
+    assert.deepEqual(clone(app.api.activeSlot().appliedColors), before.appliedColors);
+    const reload = boot({ settings: clone(app.api.s()) });
+    assert.ok(!reload.api.s().slots.some(slot => slot.id === removedId));
+    reload.close(); app.close();
+});
+
+test('slot switching leaves the hidden variable manager unbuilt until opened', () => {
+    const app = boot(); app.api.createModal();
+    app.api.addSlot('새 슬롯');
+    assert.equal(app.q('.ml-vars-list').childElementCount, 0);
+    app.q('.ml-vars-open').click();
+    assert.equal(app.q('.ml-vars-list').childElementCount, app.api.getVars().length);
     app.close();
 });

@@ -5,7 +5,7 @@ import { analyzeTheme, analyzeVariableFile, VARIABLE_FILE_PROMPT, isShadowGeomet
 
 const EXT = 'moodlight';
 const STYLE_ID = 'moodlight-override-style';
-const VERSION = '1.4.0';
+const VERSION = '1.4.1';
 
 const DEFAULT_VARS = [
     { key: 'bodyColor', css: '--SmartThemeBodyColor', label: '기본 글자' },
@@ -170,6 +170,15 @@ function addSlot(name) {
     switchSlot(slot.id);
     return true;
 }
+function deleteSlot(id) {
+    if (busy || ['macretro', 'iriver'].includes(id) || !s().slots.some(slot => slot.id === id)) return false;
+    const next = s().slots.find(slot => slot.id !== id);
+    if (!next) return false;
+    if (s().activeSlotId === id) switchSlot(next.id);
+    s().slots = s().slots.filter(slot => slot.id !== id);
+    save(); if (modalEl) refreshSlotUI(modalEl);
+    return true;
+}
 function refreshSlotUI(ct) {
     const select = ct.querySelector('.ml-slot-select');
     select.replaceChildren();
@@ -178,12 +187,16 @@ function refreshSlotUI(ct) {
         option.value = slot.id; option.textContent = slot.name; select.appendChild(option);
     }
     select.value = s().activeSlotId;
+    ct.querySelector('.ml-slot-delete-open').hidden = ['macretro', 'iriver'].includes(s().activeSlotId);
+    ct.querySelector('.ml-slot-delete-row').hidden = true;
     ct.querySelector('.ml-vars-title').textContent = `${activeSlot().name} · 변수 관리`;
     ct.querySelector('.ml-mood').value = '';
     if (currentColors) renderColors(currentColors, ct);
     else ct.querySelector('.ml-colors').replaceChildren();
     ct.querySelector('.ml-actions').style.display = currentColors ? 'flex' : 'none';
-    renderPresets(ct); renderVars(ct); setStatus('', ct); updateGenBtn();
+    renderPresets(ct);
+    if (ct.querySelector('.ml-vars-panel').classList.contains('open')) renderVars(ct);
+    setStatus('', ct); updateGenBtn();
 }
 function setBusy(value) {
     busy = value;
@@ -260,8 +273,9 @@ function restoreInlineOverrides() {
     }
     inlineOverrides.clear();
 }
-function rootColorMatches(v, color) {
-    const actual = parseThemeColor(resolveColor(getComputedStyle(document.documentElement).getPropertyValue(v.css).trim()));
+function rootColorMatches(v, color, root = getComputedStyle(document.documentElement)) {
+    const raw = root.getPropertyValue(v.css).trim();
+    const actual = parseThemeColor(raw) || parseThemeColor(resolveColor(raw));
     const expected = parseThemeColor(processColor(v, color));
     return !!actual && !!expected && actual.color === expected.color && Math.abs(actual.alpha - expected.alpha) < 0.005;
 }
@@ -309,7 +323,7 @@ function applicationReport(colors, detailed = false) {
     const root = getComputedStyle(document.documentElement), body = getComputedStyle(document.body);
     const variables = getVars().filter(v => colors?.[v.key] && isEnabled(v.css) && !v.direct);
     const checked = variables.filter(v => !isShadowGeometry(v.shadowGeometry));
-    const mismatched = checked.filter(v => !rootColorMatches(v, colors[v.key])).map(v => v.css);
+    const mismatched = checked.filter(v => !rootColorMatches(v, colors[v.key], root)).map(v => v.css);
     const elementColors = {};
     for (const selector of ['#top-bar', '#chat', '#chat .mes_text', '#send_form']) {
         const el = document.querySelector(selector);
@@ -381,11 +395,13 @@ function renderInjection(colors, detached = activeSlot().detachedVars || []) {
     let css = '';
     if (varLines.length) css += `:root{${varLines.join('')}}\n`;
     if (directLines.length) css += directLines.join('\n');
-    getStyleEl().textContent = css;
+    const styleEl = getStyleEl();
+    if (styleEl.textContent !== css) styleEl.textContent = css;
     // A stylesheet !important rule cannot override an inline !important value.
     // Fall back only for colors that the browser confirms did not take effect.
+    const root = getComputedStyle(document.documentElement);
     for (const v of vars.filter(v => colors[v.key] && isEnabled(v.css) && !v.direct && !isShadowGeometry(v.shadowGeometry))) {
-        if (rootColorMatches(v, colors[v.key])) continue;
+        if (rootColorMatches(v, colors[v.key], root)) continue;
         const style = document.documentElement.style;
         const value = isColorLink(v.sourceValue) && !detached.includes(v.css) ? v.sourceValue : processColor(v, colors[v.key]);
         const previous = { value: style.getPropertyValue(v.css), priority: style.getPropertyPriority(v.css) };
@@ -424,15 +440,50 @@ function normalizeColors(colors) {
 }
 
 // ========== COLOR HELPERS ==========
+function simpleColor(value) {
+    if (typeof value !== 'string') return null;
+    const text = value.trim().toLowerCase();
+    const hex = text.match(/^#([\da-f]{3}|[\da-f]{4}|[\da-f]{6}|[\da-f]{8})$/);
+    if (hex) {
+        const h = hex[1].length < 5 ? Array.from(hex[1], c => c + c).join('') : hex[1];
+        return { color: '#' + h.slice(0, 6), alpha: h.length === 8 ? parseInt(h.slice(6), 16) / 255 : 1 };
+    }
+    const rgb = text.match(/^rgba?\(([^()]*)\)$/), srgb = text.match(/^color\(srgb\s+([^()]*)\)$/);
+    if (!rgb && !srgb) return null;
+    const body = (rgb?.[1] || srgb[1]).trim();
+    let parts;
+    if (body.includes(',')) {
+        if (srgb || body.includes('/')) return null;
+        parts = body.split(',').map(p => p.trim());
+    } else {
+        const groups = body.split('/');
+        if (groups.length > 2) return null;
+        parts = groups[0].trim().split(/\s+/);
+        if (parts.length !== 3) return null;
+        if (groups.length === 2) parts.push(groups[1].trim());
+    }
+    if ((parts.length !== 3 && parts.length !== 4) || parts.some(p => !/^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?%?$/.test(p))) return null;
+    const number = (p, scale) => p.endsWith('%') ? parseFloat(p) * scale / 100 : parseFloat(p) * (srgb ? scale : 1);
+    const channels = parts.slice(0, 3).map(p => Math.max(0, Math.min(255, Math.round(number(p, 255)))));
+    const alpha = parts.length === 4 ? Math.max(0, Math.min(1, parseFloat(parts[3]) / (parts[3].endsWith('%') ? 100 : 1))) : 1;
+    return { color: '#' + channels.map(n => n.toString(16).padStart(2, '0')).join(''), alpha };
+}
+let colorProbe = null;
 function resolveColor(color) {
-    const probe = document.createElement('span');
+    if (!colorProbe?.isConnected) {
+        colorProbe = document.createElement('span');
+        colorProbe.setAttribute('aria-hidden', 'true');
+        colorProbe.style.cssText = 'position:fixed!important;width:0!important;height:0!important;overflow:hidden!important;visibility:hidden!important;pointer-events:none!important;contain:strict!important;';
+        document.body.appendChild(colorProbe);
+    }
+    const probe = colorProbe;
+    probe.style.removeProperty('color');
     probe.style.setProperty('color', color, 'important');
     if (!probe.style.color) return '';
-    document.body.appendChild(probe);
-    try { return getComputedStyle(probe).color; } finally { probe.remove(); }
+    return getComputedStyle(probe).color;
 }
 function toHex(color, fallback = '#888888') {
-    if (/^#[0-9a-f]{6}$/i.test(color)) return color.toLowerCase();
+    const simple = simpleColor(color); if (simple) return simple.color;
     try {
         const resolved = resolveColor(color);
         const rgb = resolved.match(/^rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)/);
@@ -628,14 +679,20 @@ async function importPresets(file) {
 }
 
 // ========== THEME FILES ==========
+const parsedColorCache = new Map();
 function parseThemeColor(value) {
-    if (typeof value !== 'string' || /(?:url|var|env|light-dark)\s*\(|currentcolor|[;{}@]/i.test(value)) return null;
+    if (typeof value !== 'string' || /(?:url|var|env|light-dark)\s*\(|currentcolor|\b(?:inherit|initial|unset|revert(?:-layer)?)\b|[;{}@]/i.test(value)) return null;
+    const simple = simpleColor(value); if (simple) return simple;
+    if (parsedColorCache.has(value)) return parsedColorCache.get(value);
     const resolved = resolveColor(value);
     if (!resolved || /var\(|color-mix\(/.test(resolved)) return null;
     const match = resolved.match(/(?:,|\/)\s*([\d.]+)(%)?\s*\)$/);
     const alpha = (/^rgba\(/.test(resolved) || resolved.includes('/')) && match ? Number(match[1]) / (match[2] ? 100 : 1) : 1;
     const color = toHex(resolved, null);
-    return color ? { color, alpha } : null;
+    const result = color ? { color, alpha } : null;
+    if (parsedColorCache.size >= 512) parsedColorCache.delete(parsedColorCache.keys().next().value);
+    parsedColorCache.set(value, result);
+    return result;
 }
 function analyzeThemeFile(data) { return analyzeTheme(data, parseThemeColor, DEFAULT_VARS); }
 function analyzeSlotFile(data) {
@@ -721,9 +778,11 @@ function createModal() {
   <div class="ml-body">
     <div class="ml-section">
       <div class="ml-slot-row"><span class="ml-field-label">테마 슬롯</span><select class="ml-slot-select ml-input" aria-label="테마 슬롯"></select><button class="ml-btn ml-slot-add-open" title="테마 슬롯 추가">+ 슬롯</button></div>
+      <div class="ml-slot-tools"><button class="ml-slot-delete-open" type="button" hidden>이 슬롯 삭제</button></div>
+      <div class="ml-slot-delete-row" hidden><span>이 슬롯과 저장한 프리셋을 삭제할까요?</span><button class="ml-btn ml-slot-delete-confirm" type="button">삭제</button><button class="ml-btn ml-slot-delete-cancel" type="button">취소</button></div>
       <div class="ml-slot-hint">현재 사용 중인 실리태번 테마에 맞는 슬롯을 선택해 주세요.</div>
-      <label class="ml-btn ml-theme-upload">테마·변수 파일로 슬롯 만들기<input class="ml-theme-file" type="file" accept=".json,application/json" style="display:none"/></label>
-      <button class="ml-btn ml-theme-current" type="button">현재 테마에서 슬롯 만들기</button>
+      <div class="ml-theme-create-actions"><label class="ml-btn ml-theme-upload">테마·변수 파일로 슬롯 만들기<input class="ml-theme-file" type="file" accept=".json,application/json" style="display:none"/></label>
+      <button class="ml-btn ml-theme-current" type="button">현재 테마에서 슬롯 만들기</button></div>
       <details class="ml-variable-help"><summary>공홈에서 변수 추출하기</summary><div class="ml-slot-hint">사용 중인 테마 JSON과 아래 요청문을 ChatGPT·Gemini 등에 보내 주세요. 받은 JSON 파일을 위 버튼으로 가져오면 됩니다.</div><textarea class="ml-input ml-variable-prompt" rows="7" readonly aria-label="변수 추출 요청문"></textarea><button class="ml-btn ml-prompt-copy" type="button">요청문 복사</button></details>
       <div class="ml-theme-preview" hidden></div>
       <div class="ml-slot-add-row" hidden><input class="ml-input ml-slot-name" maxlength="50" placeholder="새 슬롯 이름" aria-label="새 슬롯 이름"/><button class="ml-btn ml-slot-add">추가</button><button class="ml-btn ml-slot-cancel">취소</button></div>
@@ -765,6 +824,10 @@ function createModal() {
     const slotRow = bd.querySelector('.ml-slot-add-row'), slotName = bd.querySelector('.ml-slot-name');
     bd.querySelector('.ml-slot-add-open').onclick = () => { slotRow.hidden = false; slotName.focus(); };
     bd.querySelector('.ml-slot-cancel').onclick = () => { slotRow.hidden = true; slotName.value = ''; };
+    const deleteRow = bd.querySelector('.ml-slot-delete-row');
+    bd.querySelector('.ml-slot-delete-open').onclick = () => { deleteRow.hidden = false; };
+    bd.querySelector('.ml-slot-delete-cancel').onclick = () => { deleteRow.hidden = true; };
+    bd.querySelector('.ml-slot-delete-confirm').onclick = () => { deleteSlot(s().activeSlotId); };
     const onAddSlot = () => { if (addSlot(slotName.value)) { slotRow.hidden = true; slotName.value = ''; } };
     bd.querySelector('.ml-slot-add').onclick = onAddSlot;
     slotName.onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); onAddSlot(); } };
@@ -856,7 +919,8 @@ function createModal() {
 }
 
 function renderColors(colors, ct) {
-    const el = ct.querySelector('.ml-colors'); el.innerHTML = '';
+    const el = ct.querySelector('.ml-colors');
+    const fragment = document.createDocumentFragment();
     // Older saved palettes still show newly supported controls. Reading these
     // defaults is only an editor draft; opening the modal does not apply them.
     colors = { ...colors };
@@ -885,6 +949,8 @@ function renderColors(colors, ct) {
     function updateColor(key, val) {
         if (!key || !currentColors || !/^#[0-9A-Fa-f]{6}$/.test(val)) return;
         const variable = getVars().find(v => v.key === key);
+        const needsDetach = isColorLink(variable?.sourceValue) && !(activeSlot().detachedVars || []).includes(variable.css);
+        if (currentColors[key]?.toLowerCase() === val.toLowerCase() && !needsDetach) return;
         if (isColorLink(variable?.sourceValue)) {
             activeSlot().detachedVars = [...new Set([...(activeSlot().detachedVars || []), variable.css])];
         }
@@ -892,8 +958,8 @@ function renderColors(colors, ct) {
         injectColors(currentColors);
         for (const sw of el.querySelectorAll('.ml-color-swatch')) {
             const color = currentColors[sw.dataset.key];
-            sw.style.background = color;
-            sw.querySelector('input[type="color"]').value = color;
+            const picker = sw.querySelector('input[type="color"]');
+            if (picker.value !== color) { sw.style.background = color; picker.value = color; }
         }
         const selected = currentColors[hexInput.dataset.key];
         if (selected) {
@@ -946,8 +1012,9 @@ function renderColors(colors, ct) {
         sw.appendChild(tg);
 
         const lb = document.createElement('div'); lb.className = 'ml-color-label'; lb.textContent = v.label; lb.title = v.description || v.label;
-        item.append(sw, lb); el.appendChild(item);
+        item.append(sw, lb); fragment.appendChild(item);
     }
+    el.replaceChildren(fragment);
 
     // 첫 번째 색 자동 선택
     const firstSw = el.querySelector('.ml-color-swatch');

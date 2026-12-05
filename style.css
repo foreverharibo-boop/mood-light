@@ -128,6 +128,16 @@
 }
 
 .ml-slot-add-row[hidden] { display: none; }
+.moodlight-backdrop .ml-slot-row { display: grid; grid-template-columns: 62px minmax(0, 1fr) auto; align-items: center; gap: 6px; }
+.moodlight-backdrop .ml-slot-row > .ml-slot-select,
+.moodlight-backdrop .ml-slot-row > .ml-slot-add-open { margin: 0 !important; box-sizing: border-box; height: 34px; min-height: 34px; line-height: 1.2; align-self: center; }
+.ml-slot-tools { display: flex; justify-content: flex-end; }
+.ml-slot-delete-open { margin: 0 0 8px; padding: 0; border: 0; background: transparent; color: #777; font-size: 10px; cursor: pointer; }
+.ml-slot-delete-open[hidden], .ml-slot-delete-row[hidden] { display: none; }
+.ml-slot-delete-row { display: flex; align-items: center; gap: 6px; margin-bottom: 10px; font-size: 11px; }
+.ml-slot-delete-row > span { flex: 1; }
+.ml-theme-create-actions { display: grid; gap: 10px; margin: 10px 0; }
+.moodlight-backdrop .ml-theme-create-actions > .ml-btn { display: flex; align-items: center; justify-content: center; width: 100%; min-height: 34px; box-sizing: border-box; margin: 0 !important; }
 
 .ml-theme-upload { display: block; text-align: center; margin-bottom: 10px; }
 .ml-theme-preview[hidden] { display: none; }
@@ -760,7 +770,6 @@
 }
 
 /* --- Mobile --- */
-.ml-theme-current { width: 100%; margin: 6px 0; }
 .ml-variable-help { margin: 8px 0 14px; font-size: 13px; }
 .ml-variable-help summary { cursor: pointer; }
 .ml-variable-prompt { width: 100%; box-sizing: border-box; margin: 8px 0; resize: vertical; font-size: 12px; line-height: 1.5; }
