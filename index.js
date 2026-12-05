@@ -1,7 +1,7 @@
 // MoodLight v2 — AI-powered theme color override for SillyTavern
 import { extension_settings, getContext } from '../../../extensions.js';
 import { saveSettingsDebounced } from '../../../../script.js';
-import { analyzeTheme, isShadowGeometry } from './theme-import.js';
+import { analyzeTheme, isShadowGeometry, isColorLink, deriveThemeColors } from './theme-import.js';
 
 const EXT = 'moodlight';
 const STYLE_ID = 'moodlight-override-style';
@@ -146,7 +146,7 @@ function save() { saveSettingsDebounced(); }
 
 // ========== THEME SLOTS ==========
 function makeSlot(id, name, theme = 'custom') {
-    return { id, name, theme, customVars: [], disabledVars: [], presets: [], activePresetId: null, colors: null, appliedColors: null };
+    return { id, name, theme, customVars: [], disabledVars: [], detachedVars: [], appliedDetachedVars: [], presets: [], activePresetId: null, colors: null, appliedColors: null };
 }
 function makeId() { return globalThis.crypto?.randomUUID?.() || `ml_${Date.now().toString(36)}_${Math.random().toString(36).slice(2)}`; }
 function activeSlot() { return s().slots.find(slot => slot.id === s().activeSlotId); }
@@ -156,7 +156,7 @@ function switchSlot(id) {
     s().activeSlotId = id;
     currentColors = activeSlot().colors ? { ...activeSlot().colors } : null;
     for (const key of Object.keys(_alphaCache)) delete _alphaCache[key];
-    renderInjection(activeSlot().appliedColors);
+    renderInjection(activeSlot().appliedColors, activeSlot().appliedDetachedVars || []);
     save();
     if (modalEl) refreshSlotUI(modalEl);
     return true;
@@ -223,7 +223,7 @@ function removeVar(css) {
     d.disabledVars = (d.disabledVars || []).filter(v => v !== css);
     if (key && currentColors) delete currentColors[key];
     d.colors = currentColors ? { ...currentColors } : null;
-    renderInjection(d.appliedColors); save();
+    renderInjection(d.appliedColors, d.appliedDetachedVars || []); save();
 }
 
 // ========== CONNECTION ==========
@@ -271,12 +271,18 @@ function processColor(v, c) {
     const color = alpha >= 1 ? hex : hexToRgba(hex, alpha);
     return isShadowGeometry(v.shadowGeometry) ? `${v.shadowGeometry} ${color}` : color;
 }
-function renderInjection(colors) {
+function linkedColors(colors) {
+    return deriveThemeColors(getVars(), colors, activeSlot().detachedVars || [], parseThemeColor);
+}
+function editableVars() {
+    return getVars().filter(v => !isColorLink(v.sourceValue) || (activeSlot().detachedVars || []).includes(v.css));
+}
+function renderInjection(colors, detached = activeSlot().detachedVars || []) {
     if (!colors) { getStyleEl().textContent = ''; return; }
     colors = normalizeColors(colors);
     const vars = getVars();
     const varLines = vars.filter(v => colors[v.key] && isEnabled(v.css) && !v.direct)
-        .map(v => `${v.css}:${processColor(v, colors[v.key])} !important;`);
+        .map(v => `${v.css}:${isColorLink(v.sourceValue) && !detached.includes(v.css) ? v.sourceValue : processColor(v, colors[v.key])} !important;`);
     const directLines = vars.filter(v => colors[v.key] && isEnabled(v.css) && v.direct && DIRECT_RULES[v.key])
         .map(v => DIRECT_RULES[v.key](toHex(colors[v.key])));
 
@@ -286,18 +292,20 @@ function renderInjection(colors) {
     getStyleEl().textContent = css;
 }
 function injectColors(colors) {
-    renderInjection(colors);
     if (!colors) return;
-    colors = normalizeColors(colors);
+    colors = linkedColors(normalizeColors(colors));
+    renderInjection(colors);
     currentColors = { ...colors };
     activeSlot().colors = { ...colors };
     activeSlot().appliedColors = { ...colors };
+    activeSlot().appliedDetachedVars = [...(activeSlot().detachedVars || [])];
     save();
 }
 function clearInjection() {
     const el = document.getElementById(STYLE_ID); if (el) el.textContent = '';
     currentColors = null; activeSlot().activePresetId = null;
-    activeSlot().colors = null; activeSlot().appliedColors = null; save();
+    activeSlot().colors = null; activeSlot().appliedColors = null;
+    activeSlot().detachedVars = []; activeSlot().appliedDetachedVars = []; save();
 }
 
 function normalizeColors(colors) {
@@ -411,7 +419,7 @@ function genHarmony(base, type) {
 
 // ========== AI GENERATION ==========
 function buildPrompt(mood, existing) {
-    const vars = getVars(), keys = vars.map(v=>`"${v.key}"`).join(', ');
+    const vars = editableVars(), keys = vars.map(v=>`"${v.key}"`).join(', ');
     const descriptions = `Color roles: ${vars.map(v => `${v.key} = ${v.label}`).join('; ')}`;
     const palette = existing && Object.fromEntries(vars.filter(v => existing[v.key]).map(v => [v.key, existing[v.key]]));
     if(existing){return['You are a UI color palette designer.',descriptions,`Current palette:\n${JSON.stringify(palette,null,2)}`,`Modify: "${mood}"`,
@@ -444,7 +452,7 @@ async function generateAI(mood, existing) {
     const match = text.match(/\{[\s\S]*\}/);
     if (!match) throw new Error('응답에서 색상 JSON을 찾을 수 없습니다.');
     const parsed = JSON.parse(match[0]);
-    const colors = Object.fromEntries(getVars().filter(v => /^#[0-9a-f]{6}$/i.test(parsed?.[v.key])).map(v => [v.key, parsed[v.key]]));
+    const colors = Object.fromEntries(editableVars().filter(v => /^#[0-9a-f]{6}$/i.test(parsed?.[v.key])).map(v => [v.key, parsed[v.key]]));
     if (!Object.keys(colors).length) throw new Error('응답에 유효한 색상이 없습니다.');
     return ensureContrast(normalizeColors(colors));
 }
@@ -452,7 +460,7 @@ async function generateAI(mood, existing) {
 // ========== PRESETS ==========
 function savePreset(name, colors) {
     const slot = activeSlot(), id = makeId();
-    slot.presets.push({ id, name, colors: normalizeColors(colors) });
+    slot.presets.push({ id, name, colors: normalizeColors(colors), detachedVars: [...(slot.detachedVars || [])] });
     if (sameColors(slot.appliedColors, colors)) slot.activePresetId = id;
     save(); return id;
 }
@@ -465,6 +473,7 @@ function deletePreset(id) {
 function applyPreset(id) {
     const slot = activeSlot(), preset = slot.presets.find(p => p.id === id);
     if (!preset) return;
+    slot.detachedVars = [...(preset.detachedVars || [])];
     injectColors(preset.colors); slot.activePresetId = id; save();
 }
 function exportPresets() {
@@ -491,6 +500,7 @@ async function importPresets(file) {
                 if (Number.isFinite(v.fixedAlpha) && v.fixedAlpha >= 0 && v.fixedAlpha <= 1) target.fixedAlpha = v.fixedAlpha;
                 if (isShadowGeometry(v.shadowGeometry)) { target.shadowGeometry = v.shadowGeometry; target.decorative = true; }
                 target.tint = v.tint === true;
+                if (isColorLink(v.sourceValue)) target.sourceValue = v.sourceValue;
                 slot.customVars.push(target);
                 if (data.slot.disabledVars?.includes(v.css)) slot.disabledVars.push(v.css);
             }
@@ -505,9 +515,10 @@ async function importPresets(file) {
         if (!preset?.colors || typeof preset.colors !== 'object') continue;
         const colors = Object.fromEntries(Object.entries(preset.colors).filter(([, value]) => /^#[0-9a-f]{6}$/i.test(value)).map(([key, value]) => [keyMap.get(key) || key, value]));
         if (!Object.keys(colors).length) continue;
-        slot.presets.push({ id: makeId(), name: String(preset.name || '무제'), colors: normalizeColors(colors) }); count++;
+        const detachedVars = getVars().filter(v => Array.isArray(preset.detachedVars) && preset.detachedVars.includes(v.css)).map(v => v.css);
+        slot.presets.push({ id: makeId(), name: String(preset.name || '무제'), colors: normalizeColors(colors), detachedVars }); count++;
     }
-    renderInjection(slot.appliedColors); save(); return count;
+    renderInjection(slot.appliedColors, slot.appliedDetachedVars || []); save(); return count;
 }
 
 // ========== THEME FILES ==========
@@ -532,10 +543,11 @@ function createThemeSlot(analysis) {
         colors[key] = entry.color;
         return { key, css: entry.css, label: entry.label.trim() || '추가 색상', fixedAlpha: entry.fixedAlpha,
             tint: entry.tint, description: entry.description,
+            ...(isColorLink(entry.sourceValue) ? { sourceValue: entry.sourceValue } : {}),
             ...(isShadowGeometry(entry.shadowGeometry) ? { shadowGeometry: entry.shadowGeometry, decorative: true } : {}) };
     });
     slot.colors = colors;
-    slot.presets.push({ id: makeId(), name: '원본 색상', colors: { ...colors } });
+    slot.presets.push({ id: makeId(), name: '원본 색상', colors: { ...colors }, detachedVars: [] });
     s().slots.push(slot); switchSlot(slot.id);
     return true;
 }
@@ -719,6 +731,7 @@ function renderColors(colors, ct) {
     // defaults is only an editor draft; opening the modal does not apply them.
     colors = { ...colors };
     for (const v of getVars()) if (!colors[v.key]) colors[v.key] = readVariableColor(v);
+    colors = linkedColors(colors);
     currentColors = colors;
     activeSlot().colors = { ...colors }; save();
     const hexPreview = ct.querySelector('.ml-hex-preview');
@@ -741,18 +754,23 @@ function renderColors(colors, ct) {
     // Keep both pickers, the hex field, and the selected swatch in sync.
     function updateColor(key, val) {
         if (!key || !currentColors || !/^#[0-9A-Fa-f]{6}$/.test(val)) return;
+        const variable = getVars().find(v => v.key === key);
+        if (isColorLink(variable?.sourceValue)) {
+            activeSlot().detachedVars = [...new Set([...(activeSlot().detachedVars || []), variable.css])];
+        }
         currentColors[key] = val;
-        const sw = Array.from(el.querySelectorAll('.ml-color-swatch')).find(sw => sw.dataset.key === key);
-        if (sw) {
-            sw.style.background = val;
-            sw.querySelector('input[type="color"]').value = val;
-        }
-        if (hexInput.dataset.key === key) {
-            hexPreview.style.background = val;
-            hexPicker.value = val;
-            hexInput.value = val.toUpperCase();
-        }
         injectColors(currentColors);
+        for (const sw of el.querySelectorAll('.ml-color-swatch')) {
+            const color = currentColors[sw.dataset.key];
+            sw.style.background = color;
+            sw.querySelector('input[type="color"]').value = color;
+        }
+        const selected = currentColors[hexInput.dataset.key];
+        if (selected) {
+            hexPreview.style.background = selected;
+            hexPicker.value = selected;
+            hexInput.value = selected.toUpperCase();
+        }
     }
 
     hexPicker.oninput = hexPicker.onchange = () => updateColor(hexInput.dataset.key, hexPicker.value);
@@ -823,6 +841,7 @@ function renderPresets(ct) {
         sw.onclick=(e)=>{
             e.stopPropagation();
             currentColors={...p.colors};
+            activeSlot().detachedVars = [...(p.detachedVars || [])];
             renderColors(p.colors,ct);
             ct.querySelector('.ml-actions').style.display='flex';
             updateGenBtn();
@@ -944,5 +963,5 @@ function createSettingsUI() {
     loadSettings(); createSettingsUI();
     const slot = activeSlot();
     currentColors = slot.colors ? { ...slot.colors } : null;
-    renderInjection(slot.appliedColors);
+    renderInjection(slot.appliedColors, slot.appliedDetachedVars || []);
 })();

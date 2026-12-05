@@ -16,6 +16,32 @@ export function isShadowGeometry(value) {
     return typeof value === 'string' && /^(?:inset\s+)?(?:0|-?(?:\d*\.)?\d+(?:px|em|rem))(?:\s+(?:0|-?(?:\d*\.)?\d+(?:px|em|rem))){1,3}$/.test(value);
 }
 
+export function isColorLink(value) {
+    if (typeof value !== 'string' || value.length > 4000 || !/var\(/.test(value) || /[^\w\s#%.,+*/()\-]/.test(value)) return false;
+    const functions = Array.from(value.matchAll(/([a-z-]+)\s*\(/gi), match => match[1].toLowerCase());
+    return functions.every(name => ['var', 'rgb', 'rgba', 'hsl', 'hsla', 'color', 'color-mix', 'hwb', 'lab', 'lch', 'oklab', 'oklch', 'calc', 'min', 'max', 'clamp'].includes(name));
+}
+
+export function deriveThemeColors(variables, colors, detached, parseColor) {
+    const values = new Map(), result = { ...colors };
+    for (const v of variables) {
+        if (isColorLink(v.sourceValue) && !detached.includes(v.css)) values.set(v.css, { value: v.sourceValue });
+        else if (/^#[0-9a-f]{6}$/i.test(colors[v.key])) {
+            const hex = colors[v.key];
+            const rgb = [1, 3, 5].map(i => parseInt(hex.slice(i, i + 2), 16));
+            values.set(v.css, { value: Number.isFinite(v.fixedAlpha) ? `rgba(${rgb.join(',')},${v.fixedAlpha})` : hex });
+        }
+    }
+    for (const v of variables) {
+        if (!isColorLink(v.sourceValue) || detached.includes(v.css)) continue;
+        try {
+            const color = parseColor(resolveVariables(v.sourceValue, values, [v.css]));
+            if (color) result[v.key] = color.color;
+        } catch { /* Keep the last readable color if a dependency was removed. */ }
+    }
+    return result;
+}
+
 function rootVariables(css) {
     const values = new Map(), excluded = new Set(), stack = [];
     let start = 0, quote = '', parentheses = 0, comment = false;
@@ -120,9 +146,14 @@ export function analyzeTheme(data, parseColor, knownVariables = []) {
             const known = knownVariables.find(v => v.css === css);
             const label = known?.label || names.get(css) || koreanLabel(css, entries.length + 1);
             entries.push({ css, label, color: parsed.color, fixedAlpha: Math.max(0, Math.min(1, parsed.alpha)),
+                ...(isColorLink(value) && !shadowGeometry ? { sourceValue: value } : {}),
                 ...(shadowGeometry ? { shadowGeometry } : {}), tint: known?.tint ?? /bg|background|fill|surface|overlay/i.test(css),
                 description: known?.description || '가져온 테마의 색상입니다.' });
         } catch (error) { skipped.push({ css, reason: error.message }); }
+    }
+    const available = new Set(entries.map(entry => entry.css));
+    for (const entry of entries) {
+        if (entry.sourceValue && Array.from(entry.sourceValue.matchAll(/var\(\s*(--[\w-]+)/g), match => match[1]).some(css => !available.has(css))) delete entry.sourceValue;
     }
     if (!entries.length) throw new Error('분석할 수 있는 색상 항목이 없습니다.');
     return { name: typeof data.name === 'string' && data.name.trim() ? data.name.trim().slice(0, 80) : '가져온 테마', entries, skipped };

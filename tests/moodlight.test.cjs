@@ -330,7 +330,64 @@ test('theme color mixtures and dependent aliases preserve their actual opacity',
     assert.equal(result.entries.find(e => e.css === '--track').color, '#bfc1be');
     assert.equal(result.entries.find(e => e.css === '--track').fixedAlpha, 0.62);
     app.api.createThemeSlot(result); app.api.injectColors(app.api.colors());
-    assert.ok(app.css().includes('--track:rgba(191,193,190,0.62)'));
+    assert.ok(app.css().includes('--track:var(--line)'));
+    const track = app.w.document.createElement('div'); track.style.backgroundColor = 'var(--track)'; app.w.document.body.appendChild(track);
+    assert.equal(app.w.getComputedStyle(track).backgroundColor, 'color(srgb 0.74902 0.756863 0.745098 / 0.62)');
     assert.ok(app.css().includes('--shadow:2px 2px 0px rgba(191,193,190,0.62)'));
+    app.close();
+});
+
+test('imported parent colors update visible aliases and mixed colors; manual overrides survive presets and reload', async () => {
+    const themeCss = ':root { --main: #ff5fae; --topbar: var(--main); --soft: color-mix(in srgb, var(--topbar) 50%, white); } #top-bar { background: var(--topbar) !important; }';
+    const app = boot({ themeCss });
+    app.api.createModal();
+    app.api.createThemeSlot(app.api.analyzeThemeFile({ name: '버블껌 재현', custom_css: themeCss }));
+    const slotId = app.api.activeSlot().id;
+    const key = css => app.api.getVars().find(v => v.css === css).key;
+    const edit = (css, color) => { app.q(`[data-key="${key(css)}"]`).click(); change(app.w, app.q('.ml-hex-picker'), color); };
+    const top = app.w.document.createElement('div'); top.id = 'top-bar'; app.w.document.body.appendChild(top);
+    edit('--main', '#00ff00');
+    assert.equal(app.w.getComputedStyle(top).backgroundColor, 'rgb(0, 255, 0)');
+    assert.equal(app.api.colors()[key('--topbar')], '#00ff00');
+    assert.equal(app.api.colors()[key('--soft')], '#80ff80');
+    assert.equal(app.q(`[data-key="${key('--topbar')}"] input`).value, '#00ff00');
+    const linkedPreset = app.api.savePreset('연결 초록', app.api.colors());
+    edit('--topbar', '#0000ff'); edit('--main', '#ff0000');
+    assert.equal(app.w.getComputedStyle(top).backgroundColor, 'rgb(0, 0, 255)');
+    assert.equal(app.api.colors()[key('--soft')], '#8080ff');
+    const detachedPreset = app.api.savePreset('따로 파랑', app.api.colors());
+    app.api.applyPreset(linkedPreset);
+    assert.equal(app.w.getComputedStyle(top).backgroundColor, 'rgb(0, 255, 0)');
+    app.api.applyPreset(detachedPreset);
+    assert.equal(app.w.getComputedStyle(top).backgroundColor, 'rgb(0, 0, 255)');
+    // Loading a linked draft must not change the detached applied palette on switching/reloading.
+    app.api.activeSlot().detachedVars = [];
+    app.api.draft(app.api.activeSlot().presets.find(p => p.id === linkedPreset).colors);
+    app.api.switchSlot('iriver'); app.api.switchSlot(slotId);
+    assert.equal(app.w.getComputedStyle(top).backgroundColor, 'rgb(0, 0, 255)');
+    assert.equal(app.api.colors()[key('--topbar')], '#00ff00');
+    const reload = boot({ themeCss, settings: clone(app.api.s()) });
+    assert.ok(reload.css().includes('--topbar:#0000ff'));
+    const dest = boot({ themeCss });
+    dest.api.createThemeSlot(dest.api.analyzeThemeFile({ main_text_color: '#ffffff' }));
+    await dest.api.importPresets({ text: async () => JSON.stringify({ format: 'moodlight-slot', version: 2, slot: clone(app.api.activeSlot()) }) });
+    const imported = dest.api.activeSlot().presets.find(p => p.name === '따로 파랑');
+    dest.api.applyPreset(imported.id);
+    assert.ok(dest.css().includes('--topbar:#0000ff'));
+    assert.equal(dest.api.getVars().find(v => v.css === '--soft').sourceValue, 'color-mix(in srgb, var(--topbar) 50%, white)');
+    dest.close(); reload.close(); app.close();
+});
+
+test('AI edits request parent colors and preserve imported relationships without an extra request', async () => {
+    let calls = 0, prompt = '';
+    const app = boot({ generateRaw: async args => { calls++; prompt = args.prompt; return JSON.stringify({ [app.api.getVars().find(v => v.css === '--main').key]: '#00ff00' }); } });
+    app.api.createModal();
+    app.api.createThemeSlot(app.api.analyzeThemeFile({ custom_css: ':root { --main: #ff5fae; --topbar: var(--main); }' }));
+    const topbar = app.api.getVars().find(v => v.css === '--topbar');
+    const result = await app.api.generateAI('초록', app.api.colors());
+    app.api.draft(result); app.api.injectColors(app.api.colors());
+    assert.equal(app.api.colors()[topbar.key], '#00ff00');
+    assert.ok(!prompt.includes(topbar.key)); assert.equal(calls, 1);
+    assert.ok(app.css().includes('--topbar:var(--main)'));
     app.close();
 });
