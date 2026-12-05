@@ -29,7 +29,7 @@ function boot({ settings = {}, profiles = [], theme = 'iRiver Fog Gray Highlight
     w.eval('const extension_settings=window.settings;const getContext=()=>window.ctx;function saveSettingsDebounced(){}\n' + themeSource + '\n' + source + `
         window.api = { s, activeSlot, switchSlot, addSlot, getVars, isEnabled, toggleVar, addVar, removeVar, injectColors, clearInjection, createModal,
             generateAI, getProfiles, populateProfiles, savePreset, applyPreset, importPresets, exportPresets, setBusy, loadSettings, analyzeThemeFile, createThemeSlot, showThemePreview,
-            colors: () => currentColors, report: () => lastApplicationReport,
+            colors: () => currentColors, report: () => lastApplicationReport, analyzeSlotFile, analyzeCurrentTheme, applicationReport,
             draft: colors => { currentColors = colors; if (modalEl) renderColors(colors, modalEl); },
             render: () => renderColors(currentColors, modalEl) };
     `);
@@ -425,11 +425,90 @@ test('fallback cleanup preserves later host writes and exported diagnostics repo
     app.w.URL.createObjectURL = () => 'blob:diagnostic'; app.w.URL.revokeObjectURL = () => {};
     app.w.HTMLAnchorElement.prototype.click = () => {};
     app.api.exportPresets();
-    assert.equal(exported.diagnostics.current.version, '1.3.2');
+    assert.equal(exported.diagnostics.current.version, '1.4.0');
     assert.deepEqual(exported.diagnostics.current.mismatched, ['--main']);
     assert.equal(exported.diagnostics.lastApply.mismatched.length, 0);
     app.api.switchSlot('iriver'); // Imported slot was added beside the two built-in slots.
     assert.equal(style.getPropertyValue('--main'), '#112233');
     assert.equal(app.api.report(), null);
+    app.close();
+});
+
+test('external variable files preserve Korean labels, roles, alpha and live color links without installing CSS', async () => {
+    const app = boot({ themeCss: ':root { --page: #ffffff; --main: #ff5fae; --bar: var(--main); } #top-bar { background-color:var(--bar); }' });
+    app.api.createModal();
+    const file = { format: 'moodlight-variables', version: 1, name: '공홈 추출', variables: [
+        { css: '--page', value: '#fafafa', label: '페이지 바탕', role: 'background' },
+        { css: '--main', value: '#776890', label: '주색', role: 'accent' },
+        { css: '--bar', value: 'var(--main)', label: '상단 바', role: 'background' },
+        { css: '--text', value: 'rgba(1,2,3,0.5)', label: '옅은 글자', role: 'text' },
+    ] };
+    const input = app.q('.ml-theme-file');
+    Object.defineProperty(input, 'files', { value: [{ size: 500, text: async () => JSON.stringify(file) }] });
+    await input.onchange({ target: input });
+    app.q('.ml-theme-preview .ml-input-row button').click();
+    assert.equal(app.api.activeSlot().name, '공홈 추출');
+    assert.equal(app.api.getVars().find(v => v.css === '--text').fixedAlpha, 0.5);
+    assert.equal(app.api.getVars().find(v => v.css === '--main').role, 'accent');
+    assert.equal(app.css(), '');
+    app.q('[data-a="apply"]').click();
+    assert.ok(app.css().includes('--bar:var(--main)'));
+    assert.ok(app.css().includes('--text:rgba(1,2,3,0.5)'));
+    const dest = boot();
+    dest.api.createThemeSlot(dest.api.analyzeSlotFile({ '--placeholder': '#ffffff' }));
+    await dest.api.importPresets({ text: async () => JSON.stringify({ format: 'moodlight-slot', version: 2, slot: clone(app.api.activeSlot()) }) });
+    assert.equal(dest.api.getVars().find(v => v.css === '--main').role, 'accent');
+    assert.equal(dest.api.getVars().find(v => v.css === '--main').label, '주색');
+    dest.close(); app.close();
+});
+
+test('variable dictionaries and arrays work, malformed or injected variable files cannot mutate slots', () => {
+    const app = boot(), before = clone(app.api.s());
+    for (const data of [ { '--main': '#abc' }, { variables: { '--main': { value: '#abc', label: '주색' } } }, [{ css: '--main', value: '#abc' }] ]) {
+        assert.equal(app.api.analyzeSlotFile(data).entries[0].color, '#aabbcc');
+    }
+    for (const data of [
+        { format: 'moodlight-variables', version: 2, variables: [] },
+        { variables: [{ css: '--main;}', value: '#ffffff' }] },
+        { variables: [{ css: '--main', value: 'red;}body{display:none' }] },
+        { variables: [{ css: '--main', value: 'url(https://example.invalid/)' }] },
+        { variables: [{ css: '--main', value: '#fff', role: 'script' }] },
+        { variables: [{ css: '--main', value: '#fff' }, { css: '--main', value: '#000' }] },
+        { variables: Array.from({ length: 301 }, (_, i) => ({ css: `--v${i}`, value: '#fff' })) },
+        { format: 'moodlight-slot', version: 2, slot: {} },
+    ]) assert.throws(() => app.api.analyzeSlotFile(data));
+    assert.deepEqual(clone(app.api.s()), before);
+    app.close();
+});
+
+test('current-theme analysis uses the live user stylesheet even when its name matches an older file', () => {
+    const app = boot({ theme: '같은 테마 이름' }); app.api.createModal();
+    app.w.ctx.powerUserSettings.custom_css = ':root { --outdated: #123456; }';
+    const sheet = app.w.document.createElement('style'); sheet.id = 'custom-style';
+    sheet.textContent = ':root { --actual: #fffaf4; } #top-bar { background-color: var(--actual); }'; app.w.document.head.appendChild(sheet);
+    app.q('.ml-theme-current').click();
+    app.q('.ml-theme-preview .ml-input-row button').click();
+    assert.equal(app.api.getVars().length, 1); assert.equal(app.api.getVars()[0].css, '--actual');
+    assert.equal(app.api.activeSlot().name, '같은 테마 이름'); assert.equal(app.css(), '');
+    const prompt = app.q('.ml-variable-prompt').value;
+    assert.match(prompt, /moodlight-variables/); assert.match(prompt, /변수명을 새로 만들거나 번역하지 마세요/);
+    app.close();
+});
+
+test('diagnostics distinguish matching root variables from element rules that use unrelated fixed colors', () => {
+    const app = boot(); app.api.createModal();
+    const sheet = app.w.document.createElement('style'); sheet.id = 'custom-style';
+    sheet.textContent = ':root { --mh-topbar:#ff5fae; } #top-bar { background-color:#fffaf4!important; color:#33284d; }';
+    app.w.document.head.appendChild(sheet);
+    const top = app.w.document.createElement('div'); top.id = 'top-bar'; app.w.document.body.appendChild(top);
+    app.api.createThemeSlot(app.api.analyzeSlotFile({ '--mh-topbar': '#776890' }));
+    app.q('[data-a="apply"]').click();
+    const report = app.api.applicationReport(app.api.colors(), true);
+    assert.equal(report.mismatched.length, 0);
+    assert.equal(report.elementColors['#top-bar'].background, 'rgb(255, 250, 244)');
+    assert.match(app.q('.ml-status').textContent, /전용 변수 참조를 찾지 못했습니다/);
+    const rule = report.matchingRules.elements.find(e => e.selector === '#top-bar').rules.find(r => r.source === 'custom-style');
+    assert.equal(rule.declarations['background-color'].value, 'rgb(255, 250, 244)');
+    assert.equal(rule.declarations['background-color'].priority, 'important');
     app.close();
 });

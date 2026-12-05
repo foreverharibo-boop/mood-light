@@ -1,11 +1,11 @@
 // MoodLight v2 — AI-powered theme color override for SillyTavern
 import { extension_settings, getContext } from '../../../extensions.js';
 import { saveSettingsDebounced } from '../../../../script.js';
-import { analyzeTheme, isShadowGeometry, isColorLink, deriveThemeColors } from './theme-import.js';
+import { analyzeTheme, analyzeVariableFile, VARIABLE_FILE_PROMPT, isShadowGeometry, isColorLink, deriveThemeColors } from './theme-import.js';
 
 const EXT = 'moodlight';
 const STYLE_ID = 'moodlight-override-style';
-const VERSION = '1.3.2';
+const VERSION = '1.4.0';
 
 const DEFAULT_VARS = [
     { key: 'bodyColor', css: '--SmartThemeBodyColor', label: '기본 글자' },
@@ -265,7 +265,47 @@ function rootColorMatches(v, color) {
     const expected = parseThemeColor(processColor(v, color));
     return !!actual && !!expected && actual.color === expected.color && Math.abs(actual.alpha - expected.alpha) < 0.005;
 }
-function applicationReport(colors) {
+function matchedColorRules() {
+    const targets = ['html', 'body', '#top-bar', '#chat', '#chat .mes_text', '#send_form'].map(selector => ({ selector, element: document.querySelector(selector), rules: [] }));
+    let inspected = 0;
+    const visited = new Set();
+    function walk(rules, source, conditions = []) {
+        for (const rule of rules) {
+            if (++inspected > 10000) return;
+            if (rule.selectorText && rule.style) {
+                const declarations = {};
+                for (const property of ['color', 'background', 'background-color']) {
+                    const value = rule.style.getPropertyValue(property);
+                    if (value) declarations[property] = { value: value.replace(/url\([^)]*\)/gi, 'url([omitted])'), priority: rule.style.getPropertyPriority(property) };
+                }
+                if (Object.keys(declarations).length) for (const target of targets) {
+                    try { if (target.element?.matches(rule.selectorText) && target.rules.length < 150) target.rules.push({ source, selector: rule.selectorText, conditions, declarations }); } catch {}
+                }
+            }
+            if (rule.cssRules) {
+                let next = conditions;
+                if (rule.conditionText) {
+                    const type = rule.constructor.name;
+                    const active = type === 'CSSMediaRule' ? globalThis.matchMedia?.(rule.conditionText)?.matches ?? null : type === 'CSSSupportsRule' ? globalThis.CSS?.supports?.(rule.conditionText) ?? null : null;
+                    next = [...conditions, { condition: rule.conditionText, active }];
+                }
+                walk(rule.cssRules, source, next);
+            }
+        }
+    }
+    let unreadableStylesheets = 0;
+    for (const sheet of document.styleSheets) {
+        if (visited.has(sheet) || sheet.disabled || sheet.ownerNode?.id === STYLE_ID) continue;
+        visited.add(sheet);
+        try {
+            const source = sheet.ownerNode?.id || (sheet.href ? new URL(sheet.href, document.baseURI).pathname : 'inline-style');
+            walk(sheet.cssRules, source);
+        } catch { unreadableStylesheets++; }
+    }
+    return { unreadableStylesheets, truncated: inspected > 10000, elements: targets.filter(t => t.element).map(({ selector, element, rules }) => ({ selector,
+        inline: { color: element.style.color, backgroundColor: element.style.backgroundColor }, rules })) };
+}
+function applicationReport(colors, detailed = false) {
     const root = getComputedStyle(document.documentElement), body = getComputedStyle(document.body);
     const variables = getVars().filter(v => colors?.[v.key] && isEnabled(v.css) && !v.direct);
     const checked = variables.filter(v => !isShadowGeometry(v.shadowGeometry));
@@ -276,15 +316,23 @@ function applicationReport(colors) {
         if (el) { const style = getComputedStyle(el); elementColors[selector] = { color: style.color, background: style.backgroundColor }; }
     }
     const el = document.getElementById(STYLE_ID);
+    const themeCss = document.getElementById('custom-style')?.textContent ?? getContext().powerUserSettings?.custom_css ?? '';
+    const referenced = new Set(Array.from(themeCss.matchAll(/var\(\s*(--[\w-]+)/g), match => match[1]));
+    const themeVars = variables.filter(v => !v.css.startsWith('--SmartTheme') && !v.css.startsWith('--moodlight-'));
+    const themeReferences = { hasUserStyle: !!themeCss.trim(), slotVariables: themeVars.length, usedByUserStyle: themeVars.filter(v => referenced.has(v.css)).map(v => v.css) };
     return { version: VERSION, slot: activeSlot().name, theme: getContext().powerUserSettings?.theme || '',
         stylesheetConnected: !!el?.sheet, checked: checked.length, mismatched,
-        inlineFallbacks: [...inlineOverrides.keys()], elementColors,
+        inlineFallbacks: [...inlineOverrides.keys()], elementColors, themeReferences,
+        ...(detailed ? { matchingRules: matchedColorRules() } : {}),
         variables: variables.map(v => ({ css: v.css, requested: colors[v.key], root: root.getPropertyValue(v.css).trim(), body: body.getPropertyValue(v.css).trim() })) };
 }
 function showApplicationResult(ct) {
     const report = lastApplicationReport;
     if (!report) return;
-    const message = report.mismatched.length
+    const unused = report.themeReferences.hasUserStyle && report.themeReferences.slotVariables && !report.themeReferences.usedByUserStyle.length;
+    const message = unused
+        ? '현재 사용자 스타일에서 이 슬롯의 전용 변수 참조를 찾지 못했습니다. 「현재 테마에서 슬롯 만들기」로 실제 스타일을 분석해 주세요.'
+        : report.mismatched.length
         ? `색상 ${report.mismatched.length}개의 적용값이 일치하지 않습니다. ↑ 내보내기 파일에 확인 정보를 담았습니다.`
         : `색상 적용 요청 완료 · 변수 ${report.checked}개 확인${report.inlineFallbacks.length ? ' · 겹친 스타일 재적용' : ''}. 화면이 그대로라면 ↑ 내보내기 파일을 보내 주세요.`;
     setStatus(message, ct);
@@ -429,7 +477,7 @@ function contrastText(background) {
     return contrast('#000000', hex) >= contrast('#ffffff', hex) ? '#000000' : '#ffffff';
 }
 function ensureContrast(colors) {
-    const vars=getVars(), bk=vars.filter(v=>v.tint).map(v=>v.key), fg=vars.filter(v=>!v.tint && !v.decorative).map(v=>v.key);
+    const vars=getVars(), bk=vars.filter(v=>v.tint).map(v=>v.key), fg=vars.filter(v=>!v.tint && !v.decorative && v.role !== 'accent').map(v=>v.key);
     const bgKey=bk.find(k=>colors[k])||bk[0], bg=colors[bgKey]; if(!bg) return colors;
     const fixed={...colors}, bgHex=toHex(bg), bgLum=luminance(bgHex);
     for(const fk of fg){ if(!fixed[fk])continue; let hex=toHex(fixed[fk]),r=contrast(hex,bgHex);
@@ -535,7 +583,7 @@ function applyPreset(id) {
 function exportPresets() {
     const slot = activeSlot();
     const data = { format: 'moodlight-slot', version: 2, slot: { name: slot.name, theme: slot.theme, customVars: slot.customVars, disabledVars: slot.disabledVars, presets: slot.presets },
-        diagnostics: { lastApply: lastApplicationReport, current: applicationReport(slot.appliedColors), hasAppliedColors: !!slot.appliedColors, draftColors: currentColors } };
+        diagnostics: { lastApply: lastApplicationReport, current: applicationReport(slot.appliedColors, true), hasAppliedColors: !!slot.appliedColors, draftColors: currentColors } };
     const url = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' }));
     const a = document.createElement('a'); a.href = url; a.download = 'moodlight-slot.json'; a.click();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
@@ -557,6 +605,7 @@ async function importPresets(file) {
                 if (Number.isFinite(v.fixedAlpha) && v.fixedAlpha >= 0 && v.fixedAlpha <= 1) target.fixedAlpha = v.fixedAlpha;
                 if (isShadowGeometry(v.shadowGeometry)) { target.shadowGeometry = v.shadowGeometry; target.decorative = true; }
                 target.tint = v.tint === true;
+                if (['background', 'text', 'accent'].includes(v.role)) target.role = v.role;
                 if (isColorLink(v.sourceValue)) target.sourceValue = v.sourceValue;
                 slot.customVars.push(target);
                 if (data.slot.disabledVars?.includes(v.css)) slot.disabledVars.push(v.css);
@@ -589,6 +638,18 @@ function parseThemeColor(value) {
     return color ? { color, alpha } : null;
 }
 function analyzeThemeFile(data) { return analyzeTheme(data, parseThemeColor, DEFAULT_VARS); }
+function analyzeSlotFile(data) {
+    if (data?.format === 'moodlight-slot') throw new Error('이 파일은 저장한 슬롯입니다. 프리셋 옆 ↓ 가져오기를 사용해 주세요.');
+    if (data?.format || data?.variables || Array.isArray(data) || (data && Object.keys(data).length && Object.keys(data).every(key => key.startsWith('--')))) {
+        return analyzeVariableFile(data, parseThemeColor, DEFAULT_VARS);
+    }
+    return analyzeThemeFile(data);
+}
+function analyzeCurrentTheme() {
+    const settings = getContext().powerUserSettings || {};
+    const custom_css = document.getElementById('custom-style')?.textContent ?? settings.custom_css ?? '';
+    return analyzeThemeFile({ ...settings, name: settings.theme || '현재 테마', custom_css });
+}
 function createThemeSlot(analysis) {
     if (busy) return false;
     const selected = analysis.entries.filter(entry => entry.enabled !== false);
@@ -600,6 +661,7 @@ function createThemeSlot(analysis) {
         colors[key] = entry.color;
         return { key, css: entry.css, label: entry.label.trim() || '추가 색상', fixedAlpha: entry.fixedAlpha,
             tint: entry.tint, description: entry.description,
+            ...(['background', 'text', 'accent'].includes(entry.role) ? { role: entry.role } : {}),
             ...(isColorLink(entry.sourceValue) ? { sourceValue: entry.sourceValue } : {}),
             ...(isShadowGeometry(entry.shadowGeometry) ? { shadowGeometry: entry.shadowGeometry, decorative: true } : {}) };
     });
@@ -660,7 +722,9 @@ function createModal() {
     <div class="ml-section">
       <div class="ml-slot-row"><span class="ml-field-label">테마 슬롯</span><select class="ml-slot-select ml-input" aria-label="테마 슬롯"></select><button class="ml-btn ml-slot-add-open" title="테마 슬롯 추가">+ 슬롯</button></div>
       <div class="ml-slot-hint">현재 사용 중인 실리태번 테마에 맞는 슬롯을 선택해 주세요.</div>
-      <label class="ml-btn ml-theme-upload">테마 파일로 슬롯 만들기<input class="ml-theme-file" type="file" accept=".json,application/json" style="display:none"/></label>
+      <label class="ml-btn ml-theme-upload">테마·변수 파일로 슬롯 만들기<input class="ml-theme-file" type="file" accept=".json,application/json" style="display:none"/></label>
+      <button class="ml-btn ml-theme-current" type="button">현재 테마에서 슬롯 만들기</button>
+      <details class="ml-variable-help"><summary>공홈에서 변수 추출하기</summary><div class="ml-slot-hint">사용 중인 테마 JSON과 아래 요청문을 ChatGPT·Gemini 등에 보내 주세요. 받은 JSON 파일을 위 버튼으로 가져오면 됩니다.</div><textarea class="ml-input ml-variable-prompt" rows="7" readonly aria-label="변수 추출 요청문"></textarea><button class="ml-btn ml-prompt-copy" type="button">요청문 복사</button></details>
       <div class="ml-theme-preview" hidden></div>
       <div class="ml-slot-add-row" hidden><input class="ml-input ml-slot-name" maxlength="50" placeholder="새 슬롯 이름" aria-label="새 슬롯 이름"/><button class="ml-btn ml-slot-add">추가</button><button class="ml-btn ml-slot-cancel">취소</button></div>
       <div class="ml-profile-row"><span class="ml-field-label">연결 프로필</span><select class="ml-profile-select ml-input" aria-label="연결 프로필"></select></div>
@@ -710,10 +774,19 @@ function createModal() {
         setBusy(true); setStatus('테마 색상을 분석하고 있습니다.', bd);
         try {
             if (file.size > 2000000) throw new Error('2MB 이하의 테마 파일을 선택해 주세요.');
-            const analysis = analyzeThemeFile(JSON.parse(await file.text()));
+            const analysis = analyzeSlotFile(JSON.parse(await file.text()));
             showThemePreview(analysis, bd); setStatus('', bd);
         } catch (error) { setStatus(`⚠ ${error.message}`, bd); }
         finally { e.target.value = ''; setBusy(false); }
+    };
+    bd.querySelector('.ml-theme-current').onclick = () => {
+        try { showThemePreview(analyzeCurrentTheme(), bd); setStatus('현재 실리태번에 저장된 사용자 스타일에서 분석했습니다.', bd); }
+        catch (error) { setStatus(`⚠ ${error.message}`, bd); }
+    };
+    const promptField = bd.querySelector('.ml-variable-prompt'); promptField.value = VARIABLE_FILE_PROMPT;
+    bd.querySelector('.ml-prompt-copy').onclick = async () => {
+        try { await navigator.clipboard.writeText(VARIABLE_FILE_PROMPT); setStatus('요청문을 복사했습니다.', bd); }
+        catch { promptField.focus(); promptField.select(); setStatus('요청문을 선택했습니다. 복사 메뉴를 눌러 주세요.', bd); }
     };
 
     // Tabs

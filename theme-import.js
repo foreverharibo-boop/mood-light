@@ -158,3 +158,49 @@ export function analyzeTheme(data, parseColor, knownVariables = []) {
     if (!entries.length) throw new Error('분석할 수 있는 색상 항목이 없습니다.');
     return { name: typeof data.name === 'string' && data.name.trim() ? data.name.trim().slice(0, 80) : '가져온 테마', entries, skipped };
 }
+
+export const VARIABLE_FILE_PROMPT = `첨부한 SillyTavern 테마 JSON의 색상 CSS 변수만 분석하여 MoodLight용 JSON 파일로 만들어 주세요.
+파일 이름은 moodlight-variables.json으로 해 주세요. 아래 형식을 정확히 따르세요.
+{
+  "format": "moodlight-variables",
+  "version": 1,
+  "name": "원본 테마 이름",
+  "variables": [
+    { "css": "--실제-영문-변수명", "label": "보기 쉬운 한국어 이름", "value": "#aabbcc", "role": "background", "description": "어느 부분에 쓰이는 색인지" }
+  ]
+규칙:
+- css에는 원본에 실제로 있는 변수명을 대소문자까지 그대로 적으세요. 변수명을 새로 만들거나 번역하지 마세요. label과 description은 한국어로 쓰세요.
+- :root 또는 html에 공통으로 선언된 색상 변수만 추출하세요. 특정 요소나 조건에서만 선언된 변수, 크기·여백·글꼴·이미지·그림자 값은 제외하세요.
+- value는 원래 색상 값 그대로 적으세요. 투명도와 var()/color-mix() 연결을 보존하고, 참조하는 색상 변수도 함께 넣으세요. 숫자 등 제외 대상 변수를 참조한다면 계산한 색상 값을 넣으세요.
+- role은 background(배경), text(글자), accent(선·아이콘·장식 등) 중 실제 사용처에 맞게 정하세요. 임의로 색을 변경하거나 어둡게 보정하지 마세요.
+- CSS에 직접 적힌 고정 색상에 가짜 변수명을 붙이지 마세요. 변수 파일만으로는 원본의 고정 색상을 바꿀 수 없습니다.
+- variables는 최대 300개이며 변수명은 중복하지 마세요. 전체 CSS나 실행 코드, 설명 문장을 JSON 안에 추가하지 마세요.
+- 이 예시의 변수와 색은 형식 설명용입니다. 반드시 첨부 파일의 실제 값으로 바꾸세요.`;
+
+export function analyzeVariableFile(data, parseColor, knownVariables = []) {
+    if (!data || typeof data !== 'object') throw new Error('변수 JSON 파일을 선택해 주세요.');
+    if (data.format && (data.format !== 'moodlight-variables' || data.version !== 1)) throw new Error('지원하지 않는 변수 파일 형식입니다. 추출 요청문의 형식을 사용해 주세요.');
+    let variables = Array.isArray(data) ? data : data.variables;
+    if (!variables && Object.keys(data).length && Object.keys(data).every(key => key.startsWith('--'))) variables = data;
+    if (variables && !Array.isArray(variables) && typeof variables === 'object') {
+        variables = Object.entries(variables).map(([css, value]) => typeof value === 'string' ? { css, value } : { ...value, css });
+    }
+    if (!Array.isArray(variables) || !variables.length || variables.length > 300) throw new Error('variables에 색상 변수 1~300개를 넣어 주세요.');
+    const definitions = new Map();
+    for (const item of variables) {
+        if (!item || typeof item.css !== 'string' || !/^--[a-zA-Z_][a-zA-Z0-9_-]*$/.test(item.css)) throw new Error('css에는 원본의 --영문변수명을 적어 주세요.');
+        if (definitions.has(item.css)) throw new Error(`중복된 변수입니다: ${item.css}`);
+        if (typeof item.value !== 'string' || !item.value.trim() || item.value.length > 4000 || /[;{}@<>]|\/\*|url\s*\(/i.test(item.value)) throw new Error(`색상 값이 올바르지 않습니다: ${item.css}`);
+        if (item.role !== undefined && !['background', 'text', 'accent'].includes(item.role)) throw new Error(`role은 background, text, accent 중 하나여야 합니다: ${item.css}`);
+        definitions.set(item.css, item);
+    }
+    const custom_css = `:root{${Array.from(definitions.values(), item => `${item.css}:${item.value};`).join('')}}`;
+    const result = analyzeTheme({ name: data.name || '가져온 변수', custom_css }, parseColor, knownVariables);
+    for (const entry of result.entries) {
+        const item = definitions.get(entry.css);
+        if (typeof item.label === 'string' && item.label.trim()) entry.label = item.label.trim().slice(0, 60);
+        if (typeof item.description === 'string') entry.description = item.description.slice(0, 240);
+        if (item.role) { entry.role = item.role; entry.tint = item.role === 'background'; }
+    }
+    return result;
+}
